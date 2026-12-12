@@ -10,6 +10,15 @@ from starlette.responses import JSONResponse
 # only {"status": "ok"}. Everything else, GET /status included, needs the secret.
 EXEMPT_PATHS = {"/health", "/healthz"}
 DEFAULT_HEADER = "X-Eisoptric-Origin-Auth"
+# Cloud Scheduler calls the worker on its run.app address, not through Cloudflare, so it has no
+# origin secret. Cloud Run IAM guards that call. Exempt only where the tick is turned on.
+WORKER_TICK_PATH = "/internal/worker/tick"
+
+
+def _worker_tick_on() -> bool:
+    from app.core.config import get_settings
+
+    return get_settings().gateway_worker_tick
 
 
 def request_path(request: Request) -> str:
@@ -19,6 +28,8 @@ def request_path(request: Request) -> str:
 
 def origin_allowed(path: str, headers) -> bool:
     if path in EXEMPT_PATHS:
+        return True
+    if path == WORKER_TICK_PATH and _worker_tick_on():
         return True
     expected = os.environ.get("ORIGIN_AUTH_SECRET", "")
     if not expected:

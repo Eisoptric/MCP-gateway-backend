@@ -29,6 +29,7 @@ from app.features.mcp.servers.routes import router as mcp_servers_router
 from app.features.organization.org.controllers.groups import router as groups_router
 from app.features.organization.org.routes import router as org_router
 from app.features.webhooks.controllers.webhooks import router as webhooks_router
+from app.features.webhooks.controllers.worker_tick import router as worker_tick_router
 from app.features.platform.admin.routes import router as admin_router
 from app.features.policy.policies.routes import router as policies_router
 from app.features.tooling.tool_sets.routes import router as tool_sets_router
@@ -164,6 +165,7 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(org_router)
 app.include_router(webhooks_router)
+app.include_router(worker_tick_router)
 app.include_router(groups_router)
 app.include_router(approval_policies_router)
 app.include_router(agents_router)

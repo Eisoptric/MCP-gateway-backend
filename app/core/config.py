@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     in_process_runtime: bool = False
     policy_default_deny: bool = True
     gateway_embed_worker: bool = True
+    # Serve POST /internal/worker/tick, which runs the worker's passes once. For a worker that
+    # Cloud Scheduler wakes each minute and that scales to zero in between. Only the worker
+    # service turns this on; Cloud Run IAM is what keeps everyone else from calling it.
+    gateway_worker_tick: bool = False
     gateway_secret_project: str = ""
     resend_api_key: str = ""
     resend_from: str = ""

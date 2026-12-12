@@ -21,8 +21,6 @@ env:
   REDIS_TIER: ${{ vars.REDIS_TIER || 'BASIC' }}
   REDIS_SIZE_GB: ${{ vars.REDIS_SIZE_GB || '1' }}
   VPC_NETWORK: ${{ vars.VPC_NETWORK || 'default' }}
-  VPC_CONNECTOR: ${{ vars.SERVERLESS_VPC_CONNECTOR || 'gateway-vpc' }}
-  VPC_CONNECTOR_RANGE: ${{ vars.SERVERLESS_VPC_CONNECTOR_RANGE || '10.8.0.0/28' }}
 
 jobs:
   provision:
