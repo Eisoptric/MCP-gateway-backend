@@ -258,7 +258,7 @@ Rules the code enforces:
 - **One vote per member.** Only active members of the required groups may vote. Without an approval policy, the requester cannot approve their own request when another approver exists.
 - **Bound to the call.** Before running, the arguments are checked against the approved digest and the policy is evaluated again. Changed arguments, a changed policy version or a changed approval policy invalidate the approval (`409`). A policy that now denies rejects it.
 - **At most once.** Approval moves out of pending with a conditional update, and execution is claimed and committed before the upstream call. If something fails after the upstream ran, the outcome is recorded as uncertain and not retried automatically.
-- **Expiry.** A worker in the API process (`GATEWAY_EMBED_WORKER`) checks every 5 seconds, expires due approvals and delivers webhooks.
+- **Expiry.** A worker in the API process (`GATEWAY_EMBED_WORKER`) checks every 5 seconds, expires due approvals and delivers webhooks. On Cloud Run the worker is its own service, which Cloud Scheduler wakes once a minute instead (`GATEWAY_WORKER_TICK`).
 
 Reviewers use `GET /approvals` and `POST /approvals/{id}/approve`, `/reject` or `/cancel`. The agent learns the outcome from a webhook or by calling the same tool again with the same arguments and `gatewayRunId`.
 
@@ -294,6 +294,7 @@ Settings come from the environment (or `.env`); see `.env.example`. App settings
 | `IN_PROCESS_RUNTIME` | `false` | Local development and tests only: executes runs in process, keeps rate limits and MCP sessions in memory, returns invite tokens |
 | `POLICY_DEFAULT_DENY` | `true` | Deny a call when no policy applies |
 | `GATEWAY_EMBED_WORKER` | `true` | Run the approval-expiry and webhook worker in the API process |
+| `GATEWAY_WORKER_TICK` | `false` | Serve `POST /internal/worker/tick`, which runs the worker once, for a scheduler to call (Cloud Run sets it on `gateway-worker` only) |
 | `GATEWAY_SECRET_PROJECT` | empty | Google Cloud project for Secret Manager; empty keeps sealed secrets in the database |
 | `RESEND_API_KEY` / `RESEND_FROM` | empty | Email delivery for invites, codes and notices |
 | `POLICY_LLM_MODEL` / `ANTHROPIC_ORGANIZATION_ID` / `ANTHROPIC_FEDERATION_RULE_ID` / `ANTHROPIC_SERVICE_ACCOUNT_ID` / `ANTHROPIC_WORKSPACE_ID` / `ANTHROPIC_AUDIENCE` | empty (`ANTHROPIC_AUDIENCE` defaults to `https://api.anthropic.com`) | Claude model and Anthropic Workload Identity Federation settings for drafted policy rules (exchanges Cloud Run OIDC identity tokens at `/v1/oauth/token`, no API key) |

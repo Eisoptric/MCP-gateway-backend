@@ -56,8 +56,8 @@ Use one identity per job, each bound to one repo only:
 
 | Identity | Used by | Roles |
 |---|---|---|
-| `github-deployer-backend` | backend `deploy-cloud-run.yml` | `roles/run.developer` (project), `roles/run.admin` on the `gateway-backend` and `gateway-worker` services (lets the deploy set their invoker policy), `roles/vpcaccess.user` (project), `roles/artifactregistry.writer` on the `gateway` repository, `roles/iam.serviceAccountUser` on `gateway-runtime` only |
-| `github-provisioner` | backend `provision-gcp.yml` | `roles/cloudsql.admin`, `roles/redis.admin`, `roles/compute.networkAdmin`, `roles/vpcaccess.admin`, `roles/artifactregistry.admin`, `roles/serviceusage.serviceUsageAdmin` |
+| `github-deployer-backend` | backend `deploy-cloud-run.yml` | `roles/run.developer` (project), `roles/run.admin` on the `gateway-backend` and `gateway-worker` services (lets the deploy set their invoker policy), `roles/artifactregistry.writer` on the `gateway` repository, `roles/iam.serviceAccountUser` on `gateway-runtime` only |
+| `github-provisioner` | backend `provision-gcp.yml` | `roles/cloudsql.admin`, `roles/redis.admin`, `roles/compute.networkAdmin`, `roles/artifactregistry.admin`, `roles/serviceusage.serviceUsageAdmin` |
 | `gateway-runtime` | the API, the worker and the migration job at runtime | see [Runtime service account](#runtime-service-account) |
 | one deployer per other repo | `gateway-frontend`, `gateway-ops` (repo `MCP-gateway-ops`), `acme-demo` (repo `demosystem`) | `roles/run.developer` plus `roles/run.admin` on its own service, `roles/artifactregistry.writer` on its registry, `roles/iam.serviceAccountUser` on its own runtime SA |
 
@@ -81,12 +81,12 @@ for SA in "$DEPLOYER" "$PROVISIONER"; do
     --member "$REPO_PRINCIPAL"
 done
 
-for ROLE in roles/run.developer roles/vpcaccess.user; do
+for ROLE in roles/run.developer; do
   gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:${DEPLOYER}" --role "$ROLE"
 done
 
 for ROLE in roles/cloudsql.admin roles/redis.admin roles/compute.networkAdmin \
-  roles/vpcaccess.admin roles/artifactregistry.admin roles/serviceusage.serviceUsageAdmin; do
+  roles/artifactregistry.admin roles/serviceusage.serviceUsageAdmin; do
   gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:${PROVISIONER}" --role "$ROLE"
 done
 ```
@@ -149,8 +149,6 @@ In the backend GitHub repo, set the variables below, then run **Actions → Prov
 | `REDIS_TIER` | `BASIC` |
 | `REDIS_SIZE_GB` | `1` |
 | `VPC_NETWORK` | `default` |
-| `SERVERLESS_VPC_CONNECTOR` | `gateway-vpc` |
-| `SERVERLESS_VPC_CONNECTOR_RANGE` | `10.8.0.0/28` |
 | `SETUP_RUNTIME_SERVICE_ACCOUNT` | unset; `true` only if the provision identity may grant IAM |
 
 Secret: `CLOUD_SQL_PASSWORD`.
@@ -198,7 +196,8 @@ Backend only:
 |---|---|---|
 | `BACKEND_CLOUD_RUN_SERVICE` | variable, e.g. `gateway-backend` | `gateway-backend` |
 | `CLOUD_SQL_INSTANCE_CONNECTION_NAME` | variable | required |
-| `SERVERLESS_VPC_CONNECTOR` | variable | required |
+| `VPC_NETWORK` | variable, the network Memorystore is on | `default` |
+| `VPC_SUBNET` | variable, a subnet of `VPC_NETWORK` in `GCP_REGION`, `/26` or larger | `default` |
 | `GATEWAY_KMS_KEY` | variable, full `cryptoKeyVersions/N` name of the MAC key (a resource name, not key material; read by deploy and provisioning) | required |
 | `CLOUD_SQL_PASSWORD` | secret, read only by provisioning; `rotate-db-password.sh` keeps it current | required to provision |
 | `GCP_PROVISION_SERVICE_ACCOUNT_EMAIL` | secret | provisioning uses `GCP_SERVICE_ACCOUNT_EMAIL` |
@@ -220,7 +219,7 @@ Backend only:
 | `ANTHROPIC_SERVICE_ACCOUNT_ID` | variable, Anthropic service account (`svac_...`) | policy drafting off |
 | `ANTHROPIC_WORKSPACE_ID` | variable, Anthropic workspace (`wrkspc_...`, when the rule spans multiple workspaces) | unset |
 | `ANTHROPIC_AUDIENCE` | variable, OIDC audience requested from Google's metadata server | `https://api.anthropic.com` |
-| Provisioning: `CLOUD_SQL_*`, `REDIS_INSTANCE`, `REDIS_TIER`, `REDIS_SIZE_GB`, `VPC_NETWORK`, `SERVERLESS_VPC_CONNECTOR_RANGE`, `SETUP_RUNTIME_SERVICE_ACCOUNT` | variable | see [Provision data plane](#provision-data-plane) |
+| Provisioning: `CLOUD_SQL_*`, `REDIS_INSTANCE`, `REDIS_TIER`, `REDIS_SIZE_GB`, `VPC_NETWORK`, `SETUP_RUNTIME_SERVICE_ACCOUNT` | variable | see [Provision data plane](#provision-data-plane) |
 
 The public origins are fixed in the workflows, not read from GitHub: the backend sets
 `PUBLIC_WS_URL=https://api.eisoptric.com` and `CORS_ORIGINS=https://console.eisoptric.com`, and the
@@ -332,6 +331,47 @@ If `GATEWAY_SECRET_PROJECT` is ever turned on, the app also creates and deletes 
 Grant `roles/secretmanager.admin` with an IAM condition
 `resource.name.startsWith("projects/PROJECT_NUMBER/secrets/sat-")` in that project. Do not grant it
 project-wide.
+
+### Network: Direct VPC egress
+
+The API, the worker and the migration job reach Memorystore with Direct VPC egress
+(`--network`/`--subnet`, private ranges only). Each instance takes an address in `VPC_SUBNET`;
+there is no serverless VPC connector and no connector VMs. The default network's `default` subnet
+in `asia-east1` is a `/20`, far more than this needs. Cloud SQL still goes through the Cloud SQL
+connection, not the VPC.
+
+Moving an older project off its connector:
+
+1. Merge and deploy. The deploy no longer reads `SERVERLESS_VPC_CONNECTOR`.
+2. Check that `gcloud run services describe gateway-backend --region asia-east1` shows the network
+   and no `vpc-access-connector` annotation, and that the API answers.
+3. Delete the connector, which still bills for its VMs while it exists:
+   `gcloud compute networks vpc-access connectors delete gateway-vpc --region asia-east1`.
+4. Remove the GitHub variables `SERVERLESS_VPC_CONNECTOR` and `SERVERLESS_VPC_CONNECTOR_RANGE`, and
+   `roles/vpcaccess.user` from the deployer.
+
+### Worker schedule
+
+`gateway-worker` runs no loop. Cloud Scheduler calls `POST /internal/worker/tick` on it once a
+minute, which expires due approvals, settles stuck tool calls, delivers due webhooks and takes the
+status sample, then returns. Between calls the worker scales to zero and costs nothing, where the
+old always-on instance with CPU always allocated cost most of the project's Cloud Run bill.
+
+The catch: an approval expires, and a webhook goes out, up to a minute later than before.
+
+The path exists only where `GATEWAY_WORKER_TICK=true`, which the deploy sets on the worker alone.
+The worker keeps `--no-allow-unauthenticated` and internal ingress; Cloud Scheduler in the same
+project is let through on the `run.app` address, and needs `roles/run.invoker` on the worker.
+
+Right after the first deploy with this setup, run as a project owner:
+
+```bash
+GCP_PROJECT_ID=eisoptric-prod GCP_REGION=asia-east1 infra/gcp/worker-scheduler.sh
+```
+
+It creates the `gateway-scheduler` service account, gives it `roles/run.invoker` on
+`gateway-worker` only, creates the `gateway-worker-tick` job and calls it once. Until it has run,
+nothing wakes the worker. Safe to re-run.
 
 ### Migrations in a Cloud Run Job
 

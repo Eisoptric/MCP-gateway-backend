@@ -258,7 +258,7 @@ curl -s -X POST localhost:8000/mcp-servers \
 - **每位成員一票。** 只有所需群組中的在職成員可以投票。沒有核准策略時，只要還有其他核准人，申請人就不能核准自己的請求。
 - **綁定在那一次呼叫上。** 執行前會比對參數與核准時的摘要，並重新評估政策。參數改變、政策版本改變或核准策略改變，都會讓核准失效（`409`）。政策若已改為拒絕，則直接駁回。
 - **最多執行一次。** 核准以條件式更新離開待核准狀態，執行權在呼叫上游之前就已取得並 commit。上游執行後若發生錯誤，結果會記為不確定，不會自動重試。
-- **到期。** API 行程中的 worker（`GATEWAY_EMBED_WORKER`）每 5 秒檢查一次，讓到期的核准失效並傳送 Webhook。
+- **到期。** API 行程中的 worker（`GATEWAY_EMBED_WORKER`）每 5 秒檢查一次，讓到期的核准失效並傳送 Webhook。在 Cloud Run 上 worker 是獨立的服務，改由 Cloud Scheduler 每分鐘喚醒一次（`GATEWAY_WORKER_TICK`）。
 
 審核者使用 `GET /approvals` 與 `POST /approvals/{id}/approve`、`/reject` 或 `/cancel`。Agent 透過 Webhook，或以相同參數加上 `gatewayRunId` 再次呼叫同一個工具，得知結果。
 
@@ -294,6 +294,7 @@ Agent 錢包與 x402 付款先前已移除（遷移 `039_drop_wallets_x402`）�
 | `IN_PROCESS_RUNTIME` | `false` | 只用於本機開發與測試：在行程內執行 run，速率限制與 MCP 工作階段存在記憶體中，回傳邀請 token |
 | `POLICY_DEFAULT_DENY` | `true` | 沒有適用政策時拒絕呼叫 |
 | `GATEWAY_EMBED_WORKER` | `true` | 在 API 行程中執行核准到期與 Webhook 的 worker |
+| `GATEWAY_WORKER_TICK` | `false` | 提供 `POST /internal/worker/tick`，讓排程器每次呼叫時把 worker 執行一次（Cloud Run 只在 `gateway-worker` 上開啟） |
 | `GATEWAY_SECRET_PROJECT` | 空 | 用於 Secret Manager 的 Google Cloud 專案；留空則把密封的秘密存在資料庫 |
 | `RESEND_API_KEY` / `RESEND_FROM` | 空 | 寄送邀請、驗證碼與通知的 Email 服務 |
 | `POLICY_LLM_MODEL` / `ANTHROPIC_ORGANIZATION_ID` / `ANTHROPIC_FEDERATION_RULE_ID` / `ANTHROPIC_SERVICE_ACCOUNT_ID` / `ANTHROPIC_WORKSPACE_ID` / `ANTHROPIC_AUDIENCE` | 空（`ANTHROPIC_AUDIENCE` 預設 `https://api.anthropic.com`） | 用於草擬政策規則的 Claude 模型與 Anthropic Workload Identity Federation 設定（以 Cloud Run OIDC token 向 `/v1/oauth/token` 換發短期憑證，免 API Key） |

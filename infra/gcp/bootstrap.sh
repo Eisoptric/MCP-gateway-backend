@@ -17,8 +17,6 @@ required_vars=(
   REDIS_TIER
   REDIS_SIZE_GB
   VPC_NETWORK
-  VPC_CONNECTOR
-  VPC_CONNECTOR_RANGE
 )
 
 for name in "${required_vars[@]}"; do
@@ -66,7 +64,6 @@ gcloud services enable \
   run.googleapis.com \
   sqladmin.googleapis.com \
   redis.googleapis.com \
-  vpcaccess.googleapis.com \
   compute.googleapis.com \
   servicenetworking.googleapis.com \
   iam.googleapis.com \
@@ -100,32 +97,8 @@ if ! gcloud services vpc-peerings list \
     --ranges google-managed-services-"${VPC_NETWORK}"
 fi
 
-echo "Ensuring serverless VPC connector ${VPC_CONNECTOR}"
-if gcloud compute networks vpc-access connectors describe "${VPC_CONNECTOR}" \
-  --region "${GCP_REGION}" >/dev/null 2>&1; then
-  state="$(gcloud compute networks vpc-access connectors describe "${VPC_CONNECTOR}" \
-    --region "${GCP_REGION}" --format='value(state)')"
-  if [[ "${state}" != "READY" ]]; then
-    echo "Connector ${VPC_CONNECTOR} is ${state}; recreating"
-    gcloud compute networks vpc-access connectors delete "${VPC_CONNECTOR}" \
-      --region "${GCP_REGION}" --quiet
-    gcloud compute networks vpc-access connectors create "${VPC_CONNECTOR}" \
-      --region "${GCP_REGION}" \
-      --network "${VPC_NETWORK}" \
-      --range "${VPC_CONNECTOR_RANGE}" \
-      --min-instances 2 \
-      --max-instances 3 \
-      --machine-type e2-micro
-  fi
-else
-  gcloud compute networks vpc-access connectors create "${VPC_CONNECTOR}" \
-    --region "${GCP_REGION}" \
-    --network "${VPC_NETWORK}" \
-    --range "${VPC_CONNECTOR_RANGE}" \
-    --min-instances 2 \
-    --max-instances 3 \
-    --machine-type e2-micro
-fi
+# No serverless VPC connector: Cloud Run reaches this network with Direct VPC egress
+# (deploy-cloud-run.yml, --network/--subnet), which has no VMs of its own.
 
 echo "Ensuring Cloud SQL instance ${CLOUD_SQL_INSTANCE}"
 # New instances: TLS required, deletion protection, daily backups and
