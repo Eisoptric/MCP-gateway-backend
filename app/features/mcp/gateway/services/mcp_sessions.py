@@ -25,6 +25,35 @@ LOCAL_CACHE_IDLE = 900
 MAX_QUEUED_NOTICES = 16
 
 
+# On Cloud Run with Direct VPC egress, a new instance may wait a minute or more before it can
+# open connections into the VPC, so the first pings to Memorystore time out. Keep trying for a
+# while before failing the start. Outside Cloud Run one try is enough: the process falls back to
+# keeping sessions in memory.
+REDIS_STARTUP_WAIT = 120.0
+REDIS_PING_TIMEOUT = 5.0
+REDIS_RETRY_PAUSE = 2.0
+
+
+async def _wait_for_redis(client) -> None:
+    on_cloud_run = bool(os.environ.get("K_SERVICE", "").strip())
+    deadline = time.monotonic() + (REDIS_STARTUP_WAIT if on_cloud_run else 0.0)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            await asyncio.wait_for(client.ping(), REDIS_PING_TIMEOUT)
+            if attempt > 1:
+                logger.info("Redis reachable after %d attempts", attempt)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if time.monotonic() >= deadline:
+                raise
+            logger.warning("Redis not reachable yet (attempt %d): %s", attempt, exc)
+            await asyncio.sleep(REDIS_RETRY_PAUSE)
+
+
 @dataclass
 class McpSession:
     session_id: str
@@ -57,7 +86,7 @@ class McpSessionHub:
 
         client = Redis.from_url(get_settings().redis_url, decode_responses=True)
         try:
-            await client.ping()
+            await _wait_for_redis(client)
         except Exception:
             await client.aclose()
             if os.environ.get("K_SERVICE", "").strip():
