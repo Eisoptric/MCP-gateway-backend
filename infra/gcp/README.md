@@ -335,7 +335,7 @@ project-wide.
 ### Network
 
 The API (`gateway-backend`) and the worker (`gateway-worker`) reach Memorystore through the
-serverless VPC connector `SERVERLESS_VPC_CONNECTOR` (`gateway-vpc` when unset), private ranges
+serverless VPC connector `VPC_CONNECTOR` (`gateway-vpc-2` when unset), private ranges
 only. The migration job talks only to Cloud SQL and uses Direct VPC egress (`--network`/`--subnet`,
 `VPC_NETWORK` and `VPC_SUBNET`, both `default` when unset), so it does not depend on the connector.
 Cloud SQL always goes through the Cloud SQL connection, not the VPC.
@@ -346,12 +346,17 @@ reachable. The cause is not known yet. Until it is, keep the connector; `bootstr
 creates one, so in a new project create it by hand:
 
 ```
-gcloud compute networks vpc-access connectors create gateway-vpc \
-  --region asia-east1 --network default --range 10.9.0.0/28 \
+gcloud compute networks vpc-access connectors create gateway-vpc-2 \
+  --region asia-east1 --network default --range 10.9.0.16/28 \
   --machine-type e2-micro --min-instances 2 --max-instances 3
 ```
 
 The deployer needs `roles/vpcaccess.user`.
+
+The first connector, `gateway-vpc` (`10.9.0.0/28`), went into a bad state in December 2026 and every
+deploy that used it failed with "Failed to prepare VPC connector". Google's advice for that state is
+to delete the connector and make a new one; `gateway-vpc-2` replaced it. Delete `gateway-vpc` once
+nothing serves from a revision that uses it.
 
 ### Worker schedule
 
