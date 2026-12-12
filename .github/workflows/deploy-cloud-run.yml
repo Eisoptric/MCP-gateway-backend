@@ -69,13 +69,8 @@ jobs:
       REDIS_CA_SECRET: ${{ vars.REDIS_CA_SECRET }}
       REDIS_CA_PATH: /etc/secrets/redis-ca/ca.pem
       CLOUD_SQL_INSTANCE_CONNECTION_NAME: ${{ vars.CLOUD_SQL_INSTANCE_CONNECTION_NAME }}
-      # The API and the worker reach Memorystore through this serverless VPC connector.
-      # Direct VPC egress timed out on every Redis ping, so they are back on the connector
-      # (infra/gcp/README.md, "Network"). The migration job needs no Redis and keeps Direct VPC.
-      # gateway-vpc went into a bad state ("Failed to prepare VPC connector") and was replaced by
-      # gateway-vpc-2. This deliberately does not read the old SERVERLESS_VPC_CONNECTOR variable,
-      # which may still name the broken connector; override with VPC_CONNECTOR instead.
-      SERVERLESS_VPC_CONNECTOR: ${{ vars.VPC_CONNECTOR || 'gateway-vpc-2' }}
+      # The API, the worker and the migration job all use Direct VPC egress on this network and
+      # subnet to reach Memorystore (infra/gcp/README.md, "Network"). No serverless VPC connector.
       VPC_NETWORK: ${{ vars.VPC_NETWORK || 'default' }}
       VPC_SUBNET: ${{ vars.VPC_SUBNET || 'default' }}
       MAX_INSTANCES: ${{ vars.MAX_INSTANCES || '10' }}
@@ -321,8 +316,9 @@ jobs:
             --env-vars-file cloud-run.env.yaml \
             --set-secrets "${API_SECRETS}" \
             --add-cloudsql-instances "${CLOUD_SQL_INSTANCE_CONNECTION_NAME}" \
-            --clear-network \
-            --vpc-connector "${SERVERLESS_VPC_CONNECTOR}" \
+            --clear-vpc-connector \
+            --network "${VPC_NETWORK}" \
+            --subnet "${VPC_SUBNET}" \
             --vpc-egress private-ranges-only \
             --startup-probe=timeoutSeconds=10,periodSeconds=10,failureThreshold=36,tcpSocket.port=8000 \
             "${extra[@]}"
@@ -356,8 +352,9 @@ jobs:
             --env-vars-file cloud-run.worker.env.yaml \
             --set-secrets "${WORKER_SECRETS}" \
             --add-cloudsql-instances "${CLOUD_SQL_INSTANCE_CONNECTION_NAME}" \
-            --clear-network \
-            --vpc-connector "${SERVERLESS_VPC_CONNECTOR}" \
+            --clear-vpc-connector \
+            --network "${VPC_NETWORK}" \
+            --subnet "${VPC_SUBNET}" \
             --vpc-egress private-ranges-only \
             --startup-probe=timeoutSeconds=10,periodSeconds=10,failureThreshold=36,tcpSocket.port=8000 \
             "${extra[@]}"
