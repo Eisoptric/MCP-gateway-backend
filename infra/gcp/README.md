@@ -334,29 +334,19 @@ project-wide.
 
 ### Network
 
-The API (`gateway-backend`) and the worker (`gateway-worker`) reach Memorystore through the
-serverless VPC connector `VPC_CONNECTOR` (`gateway-vpc-2` when unset), private ranges
-only. The migration job talks only to Cloud SQL and uses Direct VPC egress (`--network`/`--subnet`,
-`VPC_NETWORK` and `VPC_SUBNET`, both `default` when unset), so it does not depend on the connector.
-Cloud SQL always goes through the Cloud SQL connection, not the VPC.
+The API (`gateway-backend`), the worker (`gateway-worker`) and the migration job all use Direct
+VPC egress (`--network`/`--subnet`, `VPC_NETWORK` and `VPC_SUBNET`, both `default` when unset),
+private ranges only, to reach Memorystore. No serverless VPC connector is needed, and each deploy
+passes `--clear-vpc-connector` so a revision that used one drops it. Cloud SQL always goes through
+the Cloud SQL connection, not the VPC.
 
-Direct VPC egress was tried for the API in December 2026 and every Redis ping timed out, though a
-Connectivity Test from the `default` subnet to the Memorystore address on port 6379 came back
-reachable. The cause is not known yet. Until it is, keep the connector; `bootstrap.sh` no longer
-creates one, so in a new project create it by hand:
+If Redis pings time out on startup, check the `REDIS_URL` and `REDIS_CA` secrets against the
+instance before the network. Recreating Memorystore gives it a new address, AUTH string and server
+CA, and the secrets do not follow. In December 2026 that is what took the API down: `REDIS_URL`
+still named the old instance, and Direct VPC, the old connector and a new one all timed out alike.
 
-```
-gcloud compute networks vpc-access connectors create gateway-vpc-2 \
-  --region asia-east1 --network default --range 10.9.0.16/28 \
-  --machine-type e2-micro --min-instances 2 --max-instances 3
-```
-
-The deployer needs `roles/vpcaccess.user`.
-
-The first connector, `gateway-vpc` (`10.9.0.0/28`), went into a bad state in December 2026 and every
-deploy that used it failed with "Failed to prepare VPC connector". Google's advice for that state is
-to delete the connector and make a new one; `gateway-vpc-2` replaced it. Delete `gateway-vpc` once
-nothing serves from a revision that uses it.
+Two connectors from that time, `gateway-vpc` (`10.9.0.0/28`, in a bad state) and `gateway-vpc-2`
+(`10.9.0.16/28`), are no longer used once a deploy from this version is serving. Delete them then.
 
 ### Worker schedule
 
