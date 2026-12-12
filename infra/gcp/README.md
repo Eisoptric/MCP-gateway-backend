@@ -332,23 +332,26 @@ Grant `roles/secretmanager.admin` with an IAM condition
 `resource.name.startsWith("projects/PROJECT_NUMBER/secrets/sat-")` in that project. Do not grant it
 project-wide.
 
-### Network: Direct VPC egress
+### Network
 
-The API, the worker and the migration job reach Memorystore with Direct VPC egress
-(`--network`/`--subnet`, private ranges only). Each instance takes an address in `VPC_SUBNET`;
-there is no serverless VPC connector and no connector VMs. The default network's `default` subnet
-in `asia-east1` is a `/20`, far more than this needs. Cloud SQL still goes through the Cloud SQL
-connection, not the VPC.
+The API (`gateway-backend`) and the worker (`gateway-worker`) reach Memorystore through the
+serverless VPC connector `SERVERLESS_VPC_CONNECTOR` (`gateway-vpc` when unset), private ranges
+only. The migration job talks only to Cloud SQL and uses Direct VPC egress (`--network`/`--subnet`,
+`VPC_NETWORK` and `VPC_SUBNET`, both `default` when unset), so it does not depend on the connector.
+Cloud SQL always goes through the Cloud SQL connection, not the VPC.
 
-Moving an older project off its connector:
+Direct VPC egress was tried for the API in December 2026 and every Redis ping timed out, though a
+Connectivity Test from the `default` subnet to the Memorystore address on port 6379 came back
+reachable. The cause is not known yet. Until it is, keep the connector; `bootstrap.sh` no longer
+creates one, so in a new project create it by hand:
 
-1. Merge and deploy. The deploy no longer reads `SERVERLESS_VPC_CONNECTOR`.
-2. Check that `gcloud run services describe gateway-backend --region asia-east1` shows the network
-   and no `vpc-access-connector` annotation, and that the API answers.
-3. Delete the connector, which still bills for its VMs while it exists:
-   `gcloud compute networks vpc-access connectors delete gateway-vpc --region asia-east1`.
-4. Remove the GitHub variables `SERVERLESS_VPC_CONNECTOR` and `SERVERLESS_VPC_CONNECTOR_RANGE`, and
-   `roles/vpcaccess.user` from the deployer.
+```
+gcloud compute networks vpc-access connectors create gateway-vpc \
+  --region asia-east1 --network default --range 10.9.0.0/28 \
+  --machine-type e2-micro --min-instances 2 --max-instances 3
+```
+
+The deployer needs `roles/vpcaccess.user`.
 
 ### Worker schedule
 
