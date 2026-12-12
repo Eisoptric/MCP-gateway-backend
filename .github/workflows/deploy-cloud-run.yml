@@ -72,7 +72,10 @@ jobs:
       # The API and the worker reach Memorystore through this serverless VPC connector.
       # Direct VPC egress timed out on every Redis ping, so they are back on the connector
       # (infra/gcp/README.md, "Network"). The migration job needs no Redis and keeps Direct VPC.
-      SERVERLESS_VPC_CONNECTOR: ${{ vars.SERVERLESS_VPC_CONNECTOR || 'gateway-vpc' }}
+      # gateway-vpc went into a bad state ("Failed to prepare VPC connector") and was replaced by
+      # gateway-vpc-2. This deliberately does not read the old SERVERLESS_VPC_CONNECTOR variable,
+      # which may still name the broken connector; override with VPC_CONNECTOR instead.
+      SERVERLESS_VPC_CONNECTOR: ${{ vars.VPC_CONNECTOR || 'gateway-vpc-2' }}
       VPC_NETWORK: ${{ vars.VPC_NETWORK || 'default' }}
       VPC_SUBNET: ${{ vars.VPC_SUBNET || 'default' }}
       MAX_INSTANCES: ${{ vars.MAX_INSTANCES || '10' }}
