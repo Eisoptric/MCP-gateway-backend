@@ -69,8 +69,10 @@ jobs:
       REDIS_CA_SECRET: ${{ vars.REDIS_CA_SECRET }}
       REDIS_CA_PATH: /etc/secrets/redis-ca/ca.pem
       CLOUD_SQL_INSTANCE_CONNECTION_NAME: ${{ vars.CLOUD_SQL_INSTANCE_CONNECTION_NAME }}
-      # Direct VPC egress: the containers get addresses in this subnet and reach Memorystore
-      # through it. No connector VMs to pay for or to break (infra/gcp/README.md, "Network").
+      # The API and the worker reach Memorystore through this serverless VPC connector.
+      # Direct VPC egress timed out on every Redis ping, so they are back on the connector
+      # (infra/gcp/README.md, "Network"). The migration job needs no Redis and keeps Direct VPC.
+      SERVERLESS_VPC_CONNECTOR: ${{ vars.SERVERLESS_VPC_CONNECTOR || 'gateway-vpc' }}
       VPC_NETWORK: ${{ vars.VPC_NETWORK || 'default' }}
       VPC_SUBNET: ${{ vars.VPC_SUBNET || 'default' }}
       MAX_INSTANCES: ${{ vars.MAX_INSTANCES || '10' }}
@@ -316,9 +318,8 @@ jobs:
             --env-vars-file cloud-run.env.yaml \
             --set-secrets "${API_SECRETS}" \
             --add-cloudsql-instances "${CLOUD_SQL_INSTANCE_CONNECTION_NAME}" \
-            --clear-vpc-connector \
-            --network "${VPC_NETWORK}" \
-            --subnet "${VPC_SUBNET}" \
+            --clear-network \
+            --vpc-connector "${SERVERLESS_VPC_CONNECTOR}" \
             --vpc-egress private-ranges-only \
             --startup-probe=timeoutSeconds=10,periodSeconds=10,failureThreshold=36,tcpSocket.port=8000 \
             "${extra[@]}"
@@ -352,9 +353,8 @@ jobs:
             --env-vars-file cloud-run.worker.env.yaml \
             --set-secrets "${WORKER_SECRETS}" \
             --add-cloudsql-instances "${CLOUD_SQL_INSTANCE_CONNECTION_NAME}" \
-            --clear-vpc-connector \
-            --network "${VPC_NETWORK}" \
-            --subnet "${VPC_SUBNET}" \
+            --clear-network \
+            --vpc-connector "${SERVERLESS_VPC_CONNECTOR}" \
             --vpc-egress private-ranges-only \
             --startup-probe=timeoutSeconds=10,periodSeconds=10,failureThreshold=36,tcpSocket.port=8000 \
             "${extra[@]}"
