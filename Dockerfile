@@ -1,7 +1,7 @@
 # python:3.12-slim, pinned to the multi-arch index digest it pointed at on
 # 2026-10-20. Dependabot (docker ecosystem) proposes digest bumps. To re-pin by
 # hand: docker buildx imagetools inspect python:3.12-slim, and copy "Digest".
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 WORKDIR /app
 
