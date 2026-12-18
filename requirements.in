@@ -35,6 +35,6 @@ google-cloud-secret-manager==2.31.0
 google-cloud-kms==3.19.0
 redis==8.1.0
 # Security fixes for shared TLS trust and parsers used by transitive dependencies.
-certifi==2026.10.23
+certifi==2026.11.20
 opentelemetry-api==1.45.2
 pyasn1==0.6.5
