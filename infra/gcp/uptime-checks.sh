@@ -94,7 +94,7 @@ print(json.dumps({
     "documentation": {
         "mimeType": "text/markdown",
         "content": "GET /health did not answer 200 through Cloudflare. "
-                   "See /status for the API, database and Redis, and the Cloud Run logs.",
+                   "See /status for the API and database, and the Cloud Run logs.",
     },
 }))
 EOF

@@ -89,12 +89,12 @@ async def test_mcp_session_hub_bind_propagates_across_instances():
 
 
 @pytest.mark.asyncio
-async def test_mcp_session_hub_bind_publishes_redis_event():
+async def test_mcp_session_hub_bind_publishes_shared_event():
     from app.features.mcp.gateway.services.mcp_sessions import CHANNEL, McpSessionHub
 
     published: list[tuple[str, str]] = []
 
-    class FakeRedis:
+    class FakeStore:
         async def set(self, *args, **kwargs):
             return True
 
@@ -105,7 +105,7 @@ async def test_mcp_session_hub_bind_publishes_redis_event():
             published.append((channel, message))
 
     hub = McpSessionHub()
-    hub._redis = FakeRedis()
+    hub._store = FakeStore()
     hub._attach("sess_2", "user_1", "", "client_1")
     await hub.bind("sess_2", "user_1", "agent_99", "client_1")
 

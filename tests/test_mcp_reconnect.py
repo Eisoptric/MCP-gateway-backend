@@ -196,8 +196,8 @@ async def test_two_initializes_at_once_share_one_agent(client, monkeypatch, step
     assert record is not None and record.agent_id == agents[0]["id"]
 
 
-class _SharedRedis:
-    """Enough of Redis for the session hub. Published events reach the hub as its listener would."""
+class _SharedStore:
+    """Enough of the shared store for the session hub. Published events reach the hub as its listener would."""
 
     def __init__(self, hub) -> None:
         self.hub = hub
@@ -231,7 +231,7 @@ async def test_an_old_stream_ending_does_not_detach_the_new_one():
     from app.features.mcp.gateway.services.mcp_sessions import LIST_CHANGED, McpSessionHub
 
     hub = McpSessionHub()
-    hub._redis = _SharedRedis(hub)
+    hub._store = _SharedStore(hub)
     assert await hub.open("s1", "user_1", "agent_1", "client_1") is not None
 
     # The client reconnects on this instance before the old stream's cleanup has run.
@@ -244,7 +244,7 @@ async def test_an_old_stream_ending_does_not_detach_the_new_one():
     await hub.notify(["agent_1"])
     assert new.queue.get_nowait() == LIST_CHANGED
 
-    # The newest stream still cleans up after itself, and the session lives on in Redis.
+    # The newest stream still cleans up after itself, and the session lives on in the shared store.
     await hub.detach(new, new_stream)
     assert "s1" not in hub._items
     rebuilt = await hub.get("s1", "user_1", "client_1")
@@ -254,7 +254,7 @@ async def test_an_old_stream_ending_does_not_detach_the_new_one():
 
 
 @pytest.mark.asyncio
-async def test_without_redis_a_finished_stream_keeps_the_session():
+async def test_without_the_shared_store_a_finished_stream_keeps_the_session():
     from app.features.mcp.gateway.services.mcp_sessions import McpSessionHub
 
     hub = McpSessionHub()
@@ -265,15 +265,15 @@ async def test_without_redis_a_finished_stream_keeps_the_session():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("redis", [False, True], ids=["in-memory", "redis"])
-async def test_a_notice_reaches_only_the_newest_stream(redis):
+@pytest.mark.parametrize("shared", [False, True], ids=["in-memory", "shared"])
+async def test_a_notice_reaches_only_the_newest_stream(shared):
     import asyncio
 
     from app.features.mcp.gateway.services.mcp_sessions import LIST_CHANGED, McpSessionHub
 
     hub = McpSessionHub()
-    if redis:
-        hub._redis = _SharedRedis(hub)
+    if shared:
+        hub._store = _SharedStore(hub)
     assert await hub.open("s1", "user_1", "agent_1", "client_1") is not None
 
     # Stream A is still open, unaware its client left, when the client's new stream B starts.

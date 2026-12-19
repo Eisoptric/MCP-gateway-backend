@@ -2,7 +2,7 @@
 
 Each Eisoptric app is a separate GitHub repo. Push `main` to deploy that service to Cloud Run.
 
-- Backend: Cloud Run (API `gateway-backend`, internal webhook worker `gateway-worker`) + Cloud SQL + Memorystore Redis
+- Backend: Cloud Run (API `gateway-backend`, internal webhook worker `gateway-worker`) + Cloud SQL (rate limits and MCP sessions live in Postgres too; there is no Redis)
 - Frontend: Cloud Run
 - Ops (operator console, repo `MCP-gateway-ops`): Cloud Run
 
@@ -57,7 +57,7 @@ Use one identity per job, each bound to one repo only:
 | Identity | Used by | Roles |
 |---|---|---|
 | `github-deployer-backend` | backend `deploy-cloud-run.yml` | `roles/run.developer` (project), `roles/run.admin` on the `gateway-backend` and `gateway-worker` services (lets the deploy set their invoker policy), `roles/artifactregistry.writer` on the `gateway` repository, `roles/iam.serviceAccountUser` on `gateway-runtime` only |
-| `github-provisioner` | backend `provision-gcp.yml` | `roles/cloudsql.admin`, `roles/redis.admin`, `roles/compute.networkAdmin`, `roles/artifactregistry.admin`, `roles/serviceusage.serviceUsageAdmin` |
+| `github-provisioner` | backend `provision-gcp.yml` | `roles/cloudsql.admin`, `roles/compute.networkAdmin`, `roles/artifactregistry.admin`, `roles/serviceusage.serviceUsageAdmin` |
 | `gateway-runtime` | the API, the worker and the migration job at runtime | see [Runtime service account](#runtime-service-account) |
 | one deployer per other repo | `gateway-frontend`, `gateway-ops` (repo `MCP-gateway-ops`), `acme-demo` (repo `demosystem`) | `roles/run.developer` plus `roles/run.admin` on its own service, `roles/artifactregistry.writer` on its registry, `roles/iam.serviceAccountUser` on its own runtime SA |
 
@@ -85,7 +85,7 @@ for ROLE in roles/run.developer; do
   gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:${DEPLOYER}" --role "$ROLE"
 done
 
-for ROLE in roles/cloudsql.admin roles/redis.admin roles/compute.networkAdmin \
+for ROLE in roles/cloudsql.admin roles/compute.networkAdmin \
   roles/artifactregistry.admin roles/serviceusage.serviceUsageAdmin; do
   gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:${PROVISIONER}" --role "$ROLE"
 done
@@ -145,9 +145,6 @@ In the backend GitHub repo, set the variables below, then run **Actions → Prov
 | `CLOUD_SQL_TIER` | `db-g1-small` (Enterprise edition) |
 | `CLOUD_SQL_AVAILABILITY_TYPE` | `zonal` (default) or `regional` |
 | `CLOUD_SQL_BACKUP_START_TIME` | `18:00` (UTC, default) |
-| `REDIS_INSTANCE` | `gateway-redis` |
-| `REDIS_TIER` | `BASIC` |
-| `REDIS_SIZE_GB` | `1` |
 | `VPC_NETWORK` | `default` |
 | `SETUP_RUNTIME_SERVICE_ACCOUNT` | unset; `true` only if the provision identity may grant IAM |
 
@@ -161,19 +158,17 @@ hardened:
   uses TLS), deletion protection, daily backups kept 14 days, point-in-time recovery with 7 days of
   logs, private IP only. The database user is created through the Cloud SQL Admin API. The password
   goes in a request body on stdin, never in a command-line argument.
-- **Redis**: AUTH and in-transit encryption (TLS on port 6378, server authentication).
 
-The job prints the Cloud SQL connection name and the Redis host and port. Then create the secrets:
+The job prints the Cloud SQL connection name. Then create the secrets:
 
 ```
 DATABASE_URL=postgresql+asyncpg://gateway:PASSWORD@/gateway?host=/cloudsql/PROJECT:REGION:INSTANCE
 CLOUD_SQL_INSTANCE_CONNECTION_NAME=PROJECT:REGION:INSTANCE   # GitHub variable
 ```
 
-For a new (TLS) Redis, store `REDIS_URL` as
-`rediss://:AUTH_STRING@HOST:6378/0?ssl_cert_reqs=required&ssl_ca_certs=/etc/secrets/redis-ca/ca.pem`
-(the AUTH string from `gcloud redis instances get-auth-string`) and `REDIS_CA` as the instance's
-`serverCaCerts`, and set the `REDIS_CA_SECRET` variable. An instance without TLS uses `REDIS_URL=redis://REDIS_HOST:6379/0`.
+Rate limits, sign-in marks, TOTP replay checks, OAuth refresh locks and MCP session records are
+rows of the `shared_keys` table (migration `070_shared_keys`), and API instances pass session
+notices over Postgres `LISTEN`/`NOTIFY`. Each API instance holds one connection for that listener.
 
 ## GitHub variables and secrets
 
@@ -196,7 +191,7 @@ Backend only:
 |---|---|---|
 | `BACKEND_CLOUD_RUN_SERVICE` | variable, e.g. `gateway-backend` | `gateway-backend` |
 | `CLOUD_SQL_INSTANCE_CONNECTION_NAME` | variable | required |
-| `VPC_NETWORK` | variable, the network Memorystore is on | `default` |
+| `VPC_NETWORK` | variable, the network Cloud SQL's private IP is on | `default` |
 | `VPC_SUBNET` | variable, a subnet of `VPC_NETWORK` in `GCP_REGION`, `/26` or larger | `default` |
 | `GATEWAY_KMS_KEY` | variable, full `cryptoKeyVersions/N` name of the MAC key (a resource name, not key material; read by deploy and provisioning) | required |
 | `CLOUD_SQL_PASSWORD` | secret, read only by provisioning; `rotate-db-password.sh` keeps it current | required to provision |
@@ -206,8 +201,6 @@ Backend only:
 | `MIGRATIONS_DATABASE_URL_SECRET` | variable, secret name holding a schema-owner DSN | `DATABASE_URL` |
 | `MIGRATIONS_SERVICE_ACCOUNT` | variable | `RUNTIME_SERVICE_ACCOUNT` |
 | `SEED_ON_DEPLOY` | variable, `true` to mount `SEED_USER_EMAIL` on the API | not mounted |
-| `REDIS_URL_SECRET` | variable, secret name holding `REDIS_URL` | `REDIS_URL` |
-| `REDIS_CA_SECRET` | variable, secret name holding the Memorystore server CA (PEM) | no CA mounted |
 | `LEGACY_PASSWORD_UNTIL` | variable, `YYYY-MM-DD` | legacy (pre-argon2) passwords refused; set it only while accounts from before 2026-10-16 remain |
 | `IMAGE_ATTESTATIONS` | variable, `true` for provenance and SBOM | no attestations |
 | `CONSOLE_PROXY_SECRET_NAME` | variable, secret name shared with the console (set the same variable on Frontend) | console users share the per-address login limits |
@@ -219,7 +212,7 @@ Backend only:
 | `ANTHROPIC_SERVICE_ACCOUNT_ID` | variable, Anthropic service account (`svac_...`) | policy drafting off |
 | `ANTHROPIC_WORKSPACE_ID` | variable, Anthropic workspace (`wrkspc_...`, when the rule spans multiple workspaces) | unset |
 | `ANTHROPIC_AUDIENCE` | variable, OIDC audience requested from Google's metadata server | `https://api.anthropic.com` |
-| Provisioning: `CLOUD_SQL_*`, `REDIS_INSTANCE`, `REDIS_TIER`, `REDIS_SIZE_GB`, `VPC_NETWORK`, `SETUP_RUNTIME_SERVICE_ACCOUNT` | variable | see [Provision data plane](#provision-data-plane) |
+| Provisioning: `CLOUD_SQL_*`, `VPC_NETWORK`, `SETUP_RUNTIME_SERVICE_ACCOUNT` | variable | see [Provision data plane](#provision-data-plane) |
 
 The public origins are fixed in the workflows, not read from GitHub: the backend sets
 `PUBLIC_WS_URL=https://api.eisoptric.com` and `CORS_ORIGINS=https://console.eisoptric.com`, and the
@@ -230,7 +223,7 @@ table below), so the deploy job never reads their values:
 
 | Secret Manager secret | Required |
 |---|---|
-| `DATABASE_URL`, `REDIS_URL` | yes |
+| `DATABASE_URL` | yes |
 | `ORIGIN_AUTH_SECRET` | yes on Cloud Run |
 | `GATEWAY_GITHUB_OAUTH_CLIENT_ID` / `_SECRET`, `GATEWAY_GOOGLE_OAUTH_CLIENT_ID` / `_SECRET` | for social sign-in |
 | `RESEND_API_KEY`, `RESEND_FROM` | for email |
@@ -262,7 +255,6 @@ unmounted.
 | Secret | API | Worker | Migration job |
 |---|---|---|---|
 | `DATABASE_URL` | yes | yes | yes (or `MIGRATIONS_DATABASE_URL_SECRET`) |
-| `REDIS_URL` (or `REDIS_URL_SECRET`), `REDIS_CA_SECRET` | yes | yes | no |
 | `RESEND_API_KEY`, `RESEND_FROM` | yes | yes (approval expiry sends the task-outcome email) | no |
 | `GATEWAY_GITHUB_OAUTH_*`, `GATEWAY_GOOGLE_OAUTH_*` | yes | no | no |
 | `ORIGIN_AUTH_SECRET` | yes | no (internal ingress; fails closed) | no |
@@ -305,8 +297,6 @@ It also prints `gateway-runtime`'s numeric `uniqueId` (`sub`), which you bind in
 Workload Identity Federation rule (`https://accounts.google.com`, audience `https://api.anthropic.com`)
 so the API exchanges Cloud Run OIDC tokens for short-lived Anthropic access tokens without an API key.
 
-Redis needs no IAM: access is by network plus AUTH.
-
 1. As a project IAM admin:
 
    ```bash
@@ -316,8 +306,8 @@ Redis needs no IAM: access is by network plus AUTH.
    bash infra/gcp/runtime-service-account.sh   # from the Backend repo root
    ```
 
-   Add `RUNTIME_SECRETS="... REDIS_URL_TLS REDIS_CA"` (the defaults plus any extra names) when you
-   use `REDIS_URL_SECRET` / `REDIS_CA_SECRET` or `MIGRATIONS_DATABASE_URL_SECRET`. Add
+   Add `RUNTIME_SECRETS="..."` (the defaults plus any extra names) when you use
+   `MIGRATIONS_DATABASE_URL_SECRET`. Add
    `SEED_USER_EMAIL` only while `SEED_ON_DEPLOY=true`.
 2. Set the GitHub variable `RUNTIME_SERVICE_ACCOUNT` to the printed email and deploy. The migration
    job uses the same account unless `MIGRATIONS_SERVICE_ACCOUNT` is set.
@@ -336,14 +326,13 @@ project-wide.
 
 The API (`gateway-backend`), the worker (`gateway-worker`) and the migration job all use Direct
 VPC egress (`--network`/`--subnet`, `VPC_NETWORK` and `VPC_SUBNET`, both `default` when unset),
-private ranges only, to reach Memorystore. No serverless VPC connector is needed, and each deploy
+private ranges only, which kept them in reach of Memorystore while it was used. No serverless VPC connector is needed, and each deploy
 passes `--clear-vpc-connector` so a revision that used one drops it. Cloud SQL always goes through
 the Cloud SQL connection, not the VPC.
 
-If Redis pings time out on startup, check the `REDIS_URL` and `REDIS_CA` secrets against the
-instance before the network. Recreating Memorystore gives it a new address, AUTH string and server
-CA, and the secrets do not follow. In December 2026 that is what took the API down: `REDIS_URL`
-still named the old instance, and Direct VPC, the old connector and a new one all timed out alike.
+Memorystore is no longer used. Once a deploy from this version is serving, delete the
+`gateway-redis` instance and the `REDIS_URL` and `REDIS_CA` secrets. Whether the services still need
+VPC egress at all then depends only on how they reach Cloud SQL; check that before removing it.
 
 Two connectors from that time, `gateway-vpc` (`10.9.0.0/28`, in a bad state) and `gateway-vpc-2`
 (`10.9.0.16/28`), are no longer used once a deploy from this version is serving. Delete them then.

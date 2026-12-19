@@ -756,7 +756,6 @@ class AdminService:
                 "kms_key": present("GATEWAY_KMS_KEY", settings.gateway_kms_key),
                 "origin_auth": present("ORIGIN_AUTH_SECRET", settings.origin_auth_secret),
                 "console_proxy": present("CONSOLE_PROXY_SECRET", settings.console_proxy_secret),
-                "redis_ca": bool(os.environ.get("REDIS_CA_PATH", "").strip()) or present("REDIS_CA"),
             },
             "admins": admins,
         }

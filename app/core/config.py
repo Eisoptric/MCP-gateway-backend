@@ -9,7 +9,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/gateway"
-    redis_url: str = "redis://localhost:6379/0"
     default_org_id: str = "org_default"
     default_actor_id: str = "user_operator"
     skip_db_bootstrap: bool = False

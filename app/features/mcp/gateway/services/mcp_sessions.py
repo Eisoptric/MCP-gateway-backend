@@ -3,55 +3,25 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass, field
 
-from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 LIST_CHANGED = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
-CHANNEL = "gateway:mcp:events"
+# A PostgreSQL NOTIFY channel, so a plain identifier.
+CHANNEL = "gateway_mcp_events"
 SESSION_TTL = 86_400
 # What one process keeps in memory. A record is small, but nothing else ever removed one.
 MAX_LOCAL_SESSIONS = 10_000
 # Sessions one client may hold before it has an agent: an initialize that names no agent of
 # its own opens one each time, and those have no agent to be replaced by.
 MAX_UNBOUND_PER_CLIENT = 4
-# With Redis, a local record is only a cache of the Redis one and can be rebuilt from it.
+# With the shared store, a local record is only a cache of the shared one and can be rebuilt from it.
 LOCAL_CACHE_IDLE = 900
 # Every notice says the same thing ("the tool list changed"), so a few waiting are plenty.
 MAX_QUEUED_NOTICES = 16
-
-
-# On Cloud Run with Direct VPC egress, a new instance may wait a minute or more before it can
-# open connections into the VPC, so the first pings to Memorystore time out. Keep trying for a
-# while before failing the start. Outside Cloud Run one try is enough: the process falls back to
-# keeping sessions in memory.
-REDIS_STARTUP_WAIT = 120.0
-REDIS_PING_TIMEOUT = 5.0
-REDIS_RETRY_PAUSE = 2.0
-
-
-async def _wait_for_redis(client) -> None:
-    on_cloud_run = bool(os.environ.get("K_SERVICE", "").strip())
-    deadline = time.monotonic() + (REDIS_STARTUP_WAIT if on_cloud_run else 0.0)
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            await asyncio.wait_for(client.ping(), REDIS_PING_TIMEOUT)
-            if attempt > 1:
-                logger.info("Redis reachable after %d attempts", attempt)
-            return
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if time.monotonic() >= deadline:
-                raise
-            logger.warning("Redis not reachable yet (attempt %d): %s", attempt, exc)
-            await asyncio.sleep(REDIS_RETRY_PAUSE)
 
 
 @dataclass
@@ -68,7 +38,7 @@ class McpSession:
 
 
 class McpSessionHub:
-    """Session records live in Redis so any instance can serve the stream.
+    """Session records live in the shared store (PostgreSQL) so any instance can serve the stream.
 
     The queue stays on the instance that holds the SSE connection. Tests and a
     single local process keep the record in memory.
@@ -76,26 +46,17 @@ class McpSessionHub:
 
     def __init__(self) -> None:
         self._items: dict[str, McpSession] = {}
-        self._redis = None
+        self._store = None
         self._listener: asyncio.Task | None = None
 
     async def start(self) -> None:
-        if get_settings().in_process_runtime or self._redis is not None:
-            return
-        from redis.asyncio import Redis
+        from app.core.shared_store import shared_store, use_shared_store
 
-        client = Redis.from_url(get_settings().redis_url, decode_responses=True)
-        try:
-            await _wait_for_redis(client)
-        except Exception:
-            await client.aclose()
-            from app.shared.runtime import is_cloud_run
-
-            if is_cloud_run():
-                raise
-            logger.warning("MCP sessions staying in this process because Redis is unavailable")
+        if not use_shared_store() or self._store is not None:
             return
-        self._redis = client
+        # No check that the database answers: the API needs it for everything else anyway, and
+        # the listener keeps trying until it can hold a connection.
+        self._store = shared_store()
         self._listener = asyncio.create_task(self._listen())
 
     async def stop(self) -> None:
@@ -107,21 +68,19 @@ class McpSessionHub:
                 await with_cancel
             except asyncio.CancelledError:
                 pass
-        if self._redis is not None:
-            await self._redis.aclose()
-            self._redis = None
+        self._store = None
 
     async def open(self, session_id: str, user_id: str, agent_id: str, client_id: str) -> McpSession | None:
         """Record a session id the server just issued. An id that already exists is never taken over."""
         if not session_id:
             return None
-        if self._redis is None:
+        if self._store is None:
             if session_id in self._items:
                 return self._local_get(session_id, user_id, client_id)
             self._evict_local(session_id, agent_id, client_id)
             return self._attach(session_id, user_id, agent_id, client_id)
         payload = self._record(session_id, user_id, agent_id, client_id)
-        created = await self._redis.set(f"gateway:mcp:session:{session_id}", payload, ex=SESSION_TTL, nx=True)
+        created = await self._store.set(f"gateway:mcp:session:{session_id}", payload, ex=SESSION_TTL, nx=True)
         if not created:
             return await self.get(session_id, user_id, client_id)
         await self._claim_owner(session_id, agent_id, client_id)
@@ -135,17 +94,17 @@ class McpSessionHub:
         if record.agent_id == agent_id:
             return record
         record.agent_id = agent_id
-        if self._redis is None:
+        if self._store is None:
             self._evict_local(session_id, agent_id, client_id)
             return record
-        await self._redis.set(
+        await self._store.set(
             f"gateway:mcp:session:{session_id}",
             self._record(session_id, user_id, agent_id, client_id),
             ex=SESSION_TTL,
             xx=True,
         )
         await self._claim_owner(session_id, agent_id, client_id)
-        await self._redis.publish(
+        await self._store.publish(
             CHANNEL,
             json.dumps(
                 {
@@ -171,22 +130,22 @@ class McpSessionHub:
         )
 
     async def _claim_owner(self, session_id: str, agent_id: str, client_id: str) -> None:
-        assert self._redis is not None
+        assert self._store is not None
         if not agent_id:
             return
         owner_key = f"gateway:mcp:owner:{agent_id}:{client_id}"
-        previous = await self._redis.get(owner_key)
+        previous = await self._store.get(owner_key)
         if previous and previous != session_id:
-            await self._redis.delete(f"gateway:mcp:session:{previous}")
+            await self._store.delete(f"gateway:mcp:session:{previous}")
             self._close_local(previous)
-            await self._redis.publish(CHANNEL, json.dumps({"kind": "close", "session_id": previous}))
-        await self._redis.set(owner_key, session_id, ex=SESSION_TTL)
+            await self._store.publish(CHANNEL, json.dumps({"kind": "close", "session_id": previous}))
+        await self._store.set(owner_key, session_id, ex=SESSION_TTL)
 
     async def get(self, session_id: str, user_id: str, client_id: str) -> McpSession | None:
         local = self._local_get(session_id, user_id, client_id)
-        if local is not None or self._redis is None:
+        if local is not None or self._store is None:
             return local
-        raw = await self._redis.get(f"gateway:mcp:session:{session_id}")
+        raw = await self._store.get(f"gateway:mcp:session:{session_id}")
         if not raw:
             return None
         try:
@@ -203,17 +162,17 @@ class McpSessionHub:
         )
 
     async def notify(self, agent_ids: list[str]) -> None:
-        if self._redis is None:
+        if self._store is None:
             self._notify_local(agent_ids)
             return
-        await self._redis.publish(CHANNEL, json.dumps({"kind": "notify", "agent_ids": agent_ids}))
+        await self._store.publish(CHANNEL, json.dumps({"kind": "notify", "agent_ids": agent_ids}))
 
     async def close(self, session_id: str) -> None:
         self._close_local(session_id)
-        if self._redis is None:
+        if self._store is None:
             return
-        await self._redis.delete(f"gateway:mcp:session:{session_id}")
-        await self._redis.publish(CHANNEL, json.dumps({"kind": "close", "session_id": session_id}))
+        await self._store.delete(f"gateway:mcp:session:{session_id}")
+        await self._store.publish(CHANNEL, json.dumps({"kind": "close", "session_id": session_id}))
 
     def listen(self, record: McpSession) -> tuple[int, asyncio.Queue]:
         """An event stream starts reading this record. Returns the token its detach must pass
@@ -236,11 +195,11 @@ class McpSessionHub:
         """The event stream ended; the session itself goes on.
 
         A proxy or the platform ends a long stream sooner or later. The client then opens the
-        stream again with the same session id, which must still be known. With Redis the record
-        there is the session, so only this instance's copy and its queue are dropped. Without
-        Redis this record is the only one and stays until it is idle too long.
+        stream again with the same session id, which must still be known. With the shared store
+        the record there is the session, so only this instance's copy and its queue are dropped.
+        Without it this record is the only one and stays until it is idle too long.
         """
-        if self._redis is None:
+        if self._store is None:
             return
         # A client that reconnected on this instance before the old stream ended shares this
         # record with its new stream. Dropping it then would hide later notices from that stream.
@@ -280,7 +239,7 @@ class McpSessionHub:
     def _trim(self, newest: McpSession) -> None:
         """Keep the in-memory records bounded. The newest one is never the one removed."""
         now = time.monotonic()
-        idle_limit = LOCAL_CACHE_IDLE if self._redis is not None else SESSION_TTL
+        idle_limit = LOCAL_CACHE_IDLE if self._store is not None else SESSION_TTL
         unbound: list[str] = []
         for sid, item in list(self._items.items()):
             if item is newest:
@@ -341,41 +300,36 @@ class McpSessionHub:
                     return
 
     async def _listen(self) -> None:
-        assert self._redis is not None
+        assert self._store is not None
         while True:
-            pubsub = self._redis.pubsub()
             try:
-                await pubsub.subscribe(CHANNEL)
-                async for message in pubsub.listen():
-                    if message.get("type") != "message":
-                        continue
-                    raw = message.get("data")
-                    try:
-                        body = json.loads(raw) if isinstance(raw, str) else {}
-                    except json.JSONDecodeError:
-                        continue
-                    kind = body.get("kind")
-                    if kind == "notify":
-                        self._notify_local(list(body.get("agent_ids") or []))
-                    elif kind == "bind":
-                        self._bind_local(
-                            str(body.get("session_id") or ""),
-                            str(body.get("user_id") or ""),
-                            str(body.get("agent_id") or ""),
-                            str(body.get("client_id") or ""),
-                        )
-                    elif kind == "close":
-                        self._close_local(str(body.get("session_id") or ""))
+                async for raw in self._store.listen(CHANNEL):
+                    self._receive(raw)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("MCP session listener stopped")
-                await asyncio.sleep(1)
-            finally:
-                try:
-                    await pubsub.aclose()
-                except Exception:
-                    logger.debug("MCP session listener cleanup failed", exc_info=True)
+            await asyncio.sleep(1)
 
+    def _receive(self, raw: str) -> None:
+        """Act on a notice another instance (or this one) published."""
+        try:
+            body = json.loads(raw) if isinstance(raw, str) else {}
+        except json.JSONDecodeError:
+            return
+        if not isinstance(body, dict):
+            return
+        kind = body.get("kind")
+        if kind == "notify":
+            self._notify_local(list(body.get("agent_ids") or []))
+        elif kind == "bind":
+            self._bind_local(
+                str(body.get("session_id") or ""),
+                str(body.get("user_id") or ""),
+                str(body.get("agent_id") or ""),
+                str(body.get("client_id") or ""),
+            )
+        elif kind == "close":
+            self._close_local(str(body.get("session_id") or ""))
 
 mcp_sessions = McpSessionHub()

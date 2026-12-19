@@ -37,7 +37,6 @@ PENDING_TTL = timedelta(minutes=15)
 OUTCOME_TTL = timedelta(minutes=10)
 # What a refresh reads from the connection row, reloaded once the row is locked.
 _GRANT_COLUMNS = ("credential_id", "token_expires_at", "oauth_token_endpoint", "oauth_client_id", "oauth_resource")
-_RELEASE_REDIS_LOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
 _refresh_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -53,12 +52,13 @@ def _refresh_lock(server_id: str) -> asyncio.Lock:
 
 @asynccontextmanager
 async def _distributed_refresh_lock(server_id: str):
-    """Serialize token refreshes per server across tasks and (when Redis is configured) instances,
-    without holding a PostgreSQL FOR UPDATE lock across external HTTP calls."""
+    """Serialize token refreshes per server across tasks and (outside tests) instances, without
+    holding a PostgreSQL FOR UPDATE lock or a connection across external HTTP calls: the lock is
+    a shared_keys row that expires on its own if its holder dies."""
     async with _refresh_lock(server_id):
-        from app.core.rate_limit import _redis_client, _use_redis
+        from app.core.shared_store import shared_store, use_shared_store
 
-        client = _redis_client() if _use_redis() else None
+        client = shared_store() if use_shared_store() else None
         if client is None:
             yield
             return
@@ -78,7 +78,7 @@ async def _distributed_refresh_lock(server_id: str):
         finally:
             if acquired:
                 with suppress(Exception):
-                    await client.eval(_RELEASE_REDIS_LOCK_LUA, 1, key, owner)
+                    await client.delete_if(key, owner)
 MAX_OAUTH_RESPONSE_BYTES = 256 * 1024
 BROWSER_COOKIE_PREFIX = "gateway_mcp_"
 CALLBACK_PATH = "/mcp-servers/oauth/callback"

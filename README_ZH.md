@@ -21,7 +21,7 @@ Agent 只呼叫一個 MCP 端點。Eisoptric 只讓每個 Agent 看到自己的�
 
 MCP Gateway 位在 AI Agent 與它們使用的 MCP 伺服器之間。Agent 不再直接連到各個伺服器，而是連到 Eisoptric，以 OAuth 登入，並且只看得到組織放進它工具集的工具。每一次呼叫在送到上游伺服器之前都會先經過評估。
 
-這個 repository 是 API：在 Cloud Run 上執行的 FastAPI 應用程式，搭配 Postgres 與 Redis。主控台 [console.eisoptric.com](https://console.eisoptric.com) 是另一個 repository（[MCP-gateway-frontend](https://github.com/eisoptric/MCP-gateway-frontend)），產品介紹在 [eisoptric.com](https://eisoptric.com)。桌面 Agent Workbench 也可以像其他 MCP 用戶端一樣連到 MCP Gateway。
+這個 repository 是 API：在 Cloud Run 上執行的 FastAPI 應用程式，搭配 Postgres。主控台 [console.eisoptric.com](https://console.eisoptric.com) 是另一個 repository（[MCP-gateway-frontend](https://github.com/eisoptric/MCP-gateway-frontend)），產品介紹在 [eisoptric.com](https://eisoptric.com)。桌面 Agent Workbench 也可以像其他 MCP 用戶端一樣連到 MCP Gateway。
 
 - **每個組織一個端點。** `POST /mcp` 以 HTTP 提供 MCP（`initialize`、`tools/list`、`tools/call`）。每個連上來的 OAuth 用戶端，都會成為登入成員的一個 Agent。
 - **預設拒絕。** 某個工具有規則但沒有任何規則符合時，會被拒絕。沒有任何政策對某個工具訂規則時，依 agent 的工具集決定：該項目標記為需要核准就需要核准，否則允許。其他情況一律拒絕。
@@ -62,7 +62,6 @@ flowchart LR
   end
   E -- "HTTPS" --> U["上游 MCP 伺服器"]
   API --> DB[("Postgres")]
-  API --> R[("Redis")]
   V -- "MAC 簽章" --> K["Cloud KMS"]
 ```
 
@@ -116,27 +115,26 @@ app/
 
 ### 需求
 
-- Docker 與 Compose，用來執行 Postgres 16、Redis 7 與 API。
+- Docker 與 Compose，用來執行 Postgres 16 與 API。
 - 一把 Cloud KMS HMAC 金鑰，以及可以用它簽章的 Google 憑證。API 啟動時會透過 KMS（`GATEWAY_KMS_KEY`）衍生租戶金鑰，無法衍生就停止。只有測試套件不需要它，測試使用固定的本機金鑰。
 
 ### 執行
 
 ```bash
 cp .env.example .env
-# 填入 POSTGRES_PASSWORD 與 REDIS_PASSWORD（例如 `openssl rand -hex 16`）、
+# 填入 POSTGRES_PASSWORD（例如 `openssl rand -hex 16`）、
 # SEED_USER_EMAIL、RESEND_API_KEY 與 RESEND_FROM，並加上 GATEWAY_KMS_KEY。
 docker compose up --build
 ```
 
-在 `.env` 設定 `SEED_USER_EMAIL`，然後在主控台用這個地址註冊。Email 驗證碼證明地址屬於你，平台還沒有管理員時，這個帳號就會成為平台管理員。註冊要透過 Resend 寄驗證碼，所以必須設定 `RESEND_API_KEY` 與 `RESEND_FROM`。管理員密碼從不寫進設定。沒有設定 `POSTGRES_PASSWORD` 與 `REDIS_PASSWORD` 時，Compose 會拒絕啟動。
+在 `.env` 設定 `SEED_USER_EMAIL`，然後在主控台用這個地址註冊。Email 驗證碼證明地址屬於你，平台還沒有管理員時，這個帳號就會成為平台管理員。註冊要透過 Resend 寄驗證碼，所以必須設定 `RESEND_API_KEY` 與 `RESEND_FROM`。管理員密碼從不寫進設定。沒有設定 `POSTGRES_PASSWORD` 時，Compose 會拒絕啟動。
 
 - API：http://localhost:8000
 - 文件：http://localhost:8000/docs（在 Cloud Run 上，或任何設定 `EXPOSE_API_DOCS=false` 的環境中關閉）
-- 健康檢查：`GET /health` 只要行程在服務就回 `{"status":"ok"}`，不檢查其他東西，所以探測不會因為某個依賴出問題而失敗。`GET /status` 回報每個服務（API、資料庫，以及有使用時的 Redis）；一律回 200，結果在內容裡，五秒內重複使用同一份。`GET /status/history` 回傳每個服務過去 90 天每天的可用率：worker 每分鐘檢查每個服務一次（API 是經由對外網址檢查），把結果累計到 `status_days` 當天那一列。主控台公開的 `/status` 頁面會把這兩者畫出來
+- 健康檢查：`GET /health` 只要行程在服務就回 `{"status":"ok"}`，不檢查其他東西，所以探測不會因為某個依賴出問題而失敗。`GET /status` 回報每個服務（API 與資料庫）；一律回 200，結果在內容裡，五秒內重複使用同一份。`GET /status/history` 回傳每個服務過去 90 天每天的可用率：worker 每分鐘檢查每個服務一次（API 是經由對外網址檢查），把結果累計到 `status_days` 當天那一列。主控台公開的 `/status` 頁面會把這兩者畫出來
 - Postgres：127.0.0.1:5433（使用者 `gateway`，密碼為 `POSTGRES_PASSWORD`）
-- Redis：127.0.0.1:6379（密碼為 `REDIS_PASSWORD`）
 
-Postgres 與 Redis 只監聽 127.0.0.1。API 容器以非特權使用者（uid 10001）執行，掛載工作目錄並在變更時重新載入。啟動時會套用遷移，除非設定 `RUN_MIGRATIONS=false`。
+Postgres 只監聽 127.0.0.1。API 容器以非特權使用者（uid 10001）執行，掛載工作目錄並在變更時重新載入。啟動時會套用遷移，除非設定 `RUN_MIGRATIONS=false`。
 
 ## 驗證與 API
 
@@ -277,7 +275,6 @@ Agent 錢包與 x402 付款先前已移除（遷移 `039_drop_wallets_x402`）�
 | 變數 | 預設值 | 作用 |
 |---|---|---|
 | `DATABASE_URL` | `postgresql+asyncpg://gateway:gateway@localhost:5432/gateway` | 資料庫。Compose 以 `POSTGRES_PASSWORD` 組出它。 |
-| `REDIS_URL` | `redis://localhost:6379/0` | 速率限制與 MCP 工作階段。Compose 以 `REDIS_PASSWORD` 組出它。 |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `10` | 每個行程保留的連線數，以及負載時可以多開幾條。instance 數 × 兩者總和必須低於資料庫的連線上限。 |
 | `DB_POOL_TIMEOUT` | `10` | 請求等待空閒連線的秒數，超過即失敗 |
 | `DB_POOL_RECYCLE` | `1800` | 連線池中的連線使用多少秒後換新 |
@@ -327,7 +324,7 @@ Agent 錢包與 x402 付款先前已移除（遷移 `039_drop_wallets_x402`）�
 
 ## 安全
 
-本節說明程式碼實際做了什麼。部署面的內容（身分、Redis TLS、Cloud SQL、ingress）見 [`infra/gcp/README.md`](infra/gcp/README.md)。
+本節說明程式碼實際做了什麼。部署面的內容（身分、Cloud SQL、ingress）見 [`infra/gcp/README.md`](infra/gcp/README.md)。
 
 ### 帳號與工作階段
 
@@ -351,10 +348,10 @@ Agent 錢包與 x402 付款先前已移除（遷移 `039_drop_wallets_x402`）�
 - **對外。** MCP 端點，以及它的 OAuth metadata 指向的每個 URL，都必須是 443 埠的 HTTPS、不含帳密、不是 IP 字面值或 metadata 主機，而且只解析到公開位址。MCP 端點還必須在允許清單中。Webhook 目的地必須是標準埠的 HTTPS。
 - **對內。** 在 Cloud Run 上，除了 `/health` 之外的每個請求都必須帶有 `ORIGIN_AUTH_SECRET`，所以只有邊緣代理能連到服務。`/health` 只說明行程是否在服務。（`/healthz` 是同一個路由的舊名稱；Cloud Run 保留了這個路徑，不會轉給服務。）
 - **用戶端位址。** uvicorn 只信任來自 127.0.0.1 的 `X-Forwarded-*`。速率限制只有在來源驗證證明請求經過 Cloudflare 時才採用 `CF-Connecting-IP`，否則採用 `X-Forwarded-For` 最右邊的項目。
-- **速率限制**計數在 Redis 中，失敗時拒絕：連不到 Redis 時，受限制的路由會拒絕請求。
+- **速率限制**計數在 Postgres 中（`shared_keys` 資料表，MCP 工作階段、登入位址紀錄與 token 更新鎖也在這裡；執行個體之間以 `LISTEN`/`NOTIFY` 傳遞工作階段通知），失敗時拒絕：連不到資料庫時，受限制的路由會拒絕請求。
 - **請求大小。** 請求 body 超過 4 MiB 會被拒絕，登入與 OAuth 路由則是 64 KiB，在任何 handler 讀取之前就擋下。
 - **標頭。** 每個回應都帶有嚴格的 Content-Security-Policy（API 為 `default-src 'none'`，OAuth 頁面使用每個請求各自的 nonce）、`X-Frame-Options: DENY`、`nosniff`、`Referrer-Policy: no-referrer` 與 Permissions-Policy；HTTPS 回應另加 HSTS。未處理的錯誤只回傳通用的 500。
-- **本機。** Compose 把 Postgres 與 Redis 綁定在 127.0.0.1，兩者都必須設定密碼。
+- **本機。** Compose 把 Postgres 綁定在 127.0.0.1，而且必須設定密碼。
 
 ## 測試
 
@@ -367,7 +364,7 @@ pip install --require-hashes -r requirements-dev.txt
 pytest
 ```
 
-測試在記憶體中的 SQLite 上執行，使用 `IN_PROCESS_RUNTIME=true` 與固定的本機金庫金鑰，所以不需要 Postgres、Redis、KMS 或網路。Pytest 會載入本機的工具目錄 fixture（`tests/catalog.py`），讓執行迴圈的測試不依賴正式環境的初始資料。MCP 端點的 DNS 查詢會被替換成一個公開位址。
+測試在記憶體中的 SQLite 上執行，使用 `IN_PROCESS_RUNTIME=true` 與固定的本機金庫金鑰，所以不需要 Postgres、KMS 或網路。`tests/test_shared_store.py` 裡的並行與 `NOTIFY` 測試只在 `SHARED_STORE_POSTGRES_URL` 指向一個暫用的 Postgres 資料庫時執行。Pytest 會載入本機的工具目錄 fixture（`tests/catalog.py`），讓執行迴圈的測試不依賴正式環境的初始資料。MCP 端點的 DNS 查詢會被替換成一個公開位址。
 
 [Test workflow](.github/workflows/test.yml) 在每次推送到 `main` 與每個 pull request 時執行：先以 gitleaks 掃描目前的檔案與完整歷史（執行檔以固定的 SHA-256 核對），再以雜湊驗證安裝，接著執行 `ruff check`、對正式環境鎖檔執行 `pip-audit`，最後執行 `pytest`。另一個 job 會把所有遷移套用到 PostgreSQL 16，再把最新的一支復原後重新套用。第三個 job 會建置正式映像並在映像裡匯入應用程式，不會推送任何東西。遷移的寫法見 [`docs/migrations.md`](docs/migrations.md)。
 
@@ -390,7 +387,7 @@ pytest
 
 Cloud Run + Cloud SQL + Memorystore，金庫使用 Cloud KMS。[部署 workflow](.github/workflows/deploy-cloud-run.yml) 在每次推送到 `main` 時執行：先跑 Test workflow，再透過 `production` environment 部署，一次只執行一個部署。
 
-設定方式、所有部署變數與強化作業手冊（runtime service account、遷移 Job、Redis TLS、ingress）見 [`infra/gcp/README.md`](infra/gcp/README.md)。
+設定方式、所有部署變數與強化作業手冊（runtime service account、遷移 Job、ingress）見 [`infra/gcp/README.md`](infra/gcp/README.md)。
 
 ## 已知限制
 
@@ -401,7 +398,7 @@ Cloud Run + Cloud SQL + Memorystore，金庫使用 Cloud KMS。[部署 workflow]
 - 重設碼與 Email 驗證碼是 6 位數。猜測次數按驗證碼和位址分別設了上限，但只要知道帳號的 Email，任何人都能申請新的重設碼，蓋掉帳號主人手上那一組。要解決得改重設流程。
 - 不支援使用者驗證（user verification）的 passkey 不能用來重新驗證。
 - OAuth 授權碼被重複使用時，只能在大約一天內偵測到，因為用過的碼一天後就會清掉。
-- 帳號登入過的位址會放寬部分限制。這份紀錄放在 Redis，Redis 清空就會遺失。
+- 帳號登入過的位址會放寬部分限制。這份紀錄在 `shared_keys` 保留 30 天，清空這張資料表就會遺失。
 
 ### Gateway
 

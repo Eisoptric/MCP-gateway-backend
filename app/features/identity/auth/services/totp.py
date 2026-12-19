@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.ids import new_id, utcnow
-from app.core.rate_limit import _redis_client, _use_redis
+from app.core.shared_store import shared_store, use_shared_store
 from app.db.database import error_side_effect, standalone_counter
 from app.features.identity.auth.services.attempts import reserve_attempt
 from app.features.credentials.vault.services.credential_service import open_secret, seal
@@ -36,19 +36,6 @@ LOCKOUT = timedelta(minutes=15)
 _MAX_USED_STEPS = 4096
 _used_steps: dict[str, int] = {}
 
-# Atomic replay check + advance: reject if step <= last or already claimed, else mark used and update last.
-_CLAIM_STEP_LUA = """
-local prev = tonumber(redis.call('GET', KEYS[1]) or '0')
-local step = tonumber(ARGV[1])
-if step <= prev then
-  return 0
-end
-if not redis.call('SET', KEYS[2], '1', 'NX', 'EX', ARGV[2]) then
-  return 0
-end
-redis.call('SET', KEYS[1], tostring(step), 'EX', ARGV[2])
-return 1
-"""
 
 
 def reset() -> None:
@@ -87,18 +74,11 @@ async def _claim_step(secret_b32: str, step: int) -> bool:
     last = _used_steps.get(fp, 0)
     if step <= last:
         return False
-    if _use_redis():
+    if use_shared_store():
+        # One statement moves the last used step forward only when this step is past it, so a
+        # code is accepted once across every instance.
         try:
-            client = _redis_client()
-            claimed = await client.eval(
-                _CLAIM_STEP_LUA,
-                2,
-                f"gateway:totp:last:{fp}",
-                f"gateway:totp:used:{fp}:{step}",
-                str(step),
-                str(_WINDOW_SECONDS),
-            )
-            if not int(claimed or 0):
+            if not await shared_store().advance(f"gateway:totp:last:{fp}", step, _WINDOW_SECONDS):
                 return False
         except Exception:
             return False

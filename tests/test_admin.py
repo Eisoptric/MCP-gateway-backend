@@ -145,7 +145,7 @@ async def test_platform_overview_and_org_lifecycle(client):
     body = platform.json()
     assert body["admins"] and all(item["is_platform_admin"] for item in body["admins"])
     # Whether each secret is set, never its value.
-    assert set(body["secrets"]) == {"kms_key", "origin_auth", "console_proxy", "redis_ca"}
+    assert set(body["secrets"]) == {"kms_key", "origin_auth", "console_proxy"}
     assert all(isinstance(value, bool) for value in body["secrets"].values())
 
 

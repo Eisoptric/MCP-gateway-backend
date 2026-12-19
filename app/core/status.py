@@ -37,6 +37,8 @@ CACHE_SECONDS = 5.0
 SAMPLE_SECONDS = 60.0
 HISTORY_DAYS = 90
 KEEP_DAYS = 400
+# Redis is no longer checked: limits and sessions moved into the database. Its name stays so
+# the days it was sampled still read "Redis" in the history.
 NAMES = {"api": "API", "database": "Database", "redis": "Redis"}
 
 _cached: tuple[float, dict[str, Any]] | None = None
@@ -61,29 +63,13 @@ async def _database() -> str:
     return "operational"
 
 
-async def _redis() -> str | None:
-    """None when this deployment keeps limits and sessions in the process and has no Redis."""
-    from app.core import rate_limit
-
-    if not rate_limit._use_redis():
-        return None
-    try:
-        async with asyncio.timeout(CHECK_SECONDS):
-            await rate_limit._redis_client().ping()
-    except Exception:
-        return "down"
-    return "operational"
-
-
 async def _check() -> dict[str, Any]:
-    database, redis = await asyncio.gather(_database(), _redis())
+    database = await _database()
     services = [
         {"id": "api", "name": NAMES["api"], "status": "operational"},
+        # Sign-in limits and agent sessions live in the database too; without it sign-in and /mcp refuse.
         {"id": "database", "name": NAMES["database"], "status": database},
     ]
-    if redis is not None:
-        # Sign-in limits and agent sessions live here; without it sign-in and /mcp refuse.
-        services.append({"id": "redis", "name": NAMES["redis"], "status": redis})
     healthy = all(item["status"] == "operational" for item in services)
     return {
         "status": "ok" if healthy else "error",
@@ -122,11 +108,8 @@ async def _api_from_outside() -> str:
 
 async def sample() -> dict[str, str]:
     """A fresh reading of every service this deployment has. Never the cached report."""
-    api, database, redis = await asyncio.gather(_api_from_outside(), _database(), _redis())
-    found = {"api": api, "database": database}
-    if redis is not None:
-        found["redis"] = redis
-    return found
+    api, database = await asyncio.gather(_api_from_outside(), _database())
+    return {"api": api, "database": database}
 
 
 def _count(found: dict[str, str], day: date) -> None:
