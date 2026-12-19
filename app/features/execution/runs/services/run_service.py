@@ -43,7 +43,13 @@ class RunService:
         from app.features.execution.activity.services.zero_access import action_digest, is_zero_access
         from app.models import Policy
 
-        if arguments is None and (is_zero_access(action.arguments) or action_digest(action.arguments)):
+        if arguments is None and (
+            is_zero_access(action.arguments)
+            or (
+                action_digest(action.arguments)
+                and not (isinstance(action.arguments, dict) and isinstance(action.arguments.get("sealed"), str))
+            )
+        ):
             current_version = action.policy_version
             if action.policy_id:
                 policy = await session.get(Policy, action.policy_id)
@@ -82,7 +88,8 @@ class RunService:
         action.policy_id = decision.policy_id
         action.policy_rule_id = decision.matched_rule_id
         action.policy_version = decision.policy_version
-        action.policy_reason = decision.reason
+        if action.policy_reason != "gateway_mcp":
+            action.policy_reason = decision.reason
         await session.flush()
         await audit_service.log(
             session,

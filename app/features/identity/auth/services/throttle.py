@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ids import new_id, utcnow
 from app.core.rate_limit import client_ip, known_address, limit_address
+from app.db.database import standalone_counter
 from app.features.identity.auth.models.throttle import AuthThrottle
 
 # Per (email, client address): one code a minute and ten a day. Keyed by the pair, so requests
@@ -41,15 +42,15 @@ async def _hit(
     exempt: bool = False,
 ) -> None:
     cutoff = utcnow() - window
-    count = await session.scalar(
-        select(func.count())
-        .select_from(AuthThrottle)
-        .where(AuthThrottle.bucket == bucket, AuthThrottle.created_at >= cutoff)
-    )
-    if int(count or 0) >= limit and not exempt:
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, _WAIT)
-    session.add(AuthThrottle(id=new_id("thr"), bucket=bucket))
-    await session.flush()
+    async with standalone_counter(session) as target:
+        count = await target.scalar(
+            select(func.count())
+            .select_from(AuthThrottle)
+            .where(AuthThrottle.bucket == bucket, AuthThrottle.created_at >= cutoff)
+        )
+        if int(count or 0) >= limit and not exempt:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, _WAIT)
+        target.add(AuthThrottle(id=new_id("thr"), bucket=bucket))
 
 
 def _pair(email: str, ip: str) -> str:

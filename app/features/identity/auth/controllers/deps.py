@@ -31,15 +31,14 @@ def _origin_of(value: str) -> str:
 
 
 def _trusted_origins(request: Request) -> set[str]:
-    import os
-
     from app.core.config import get_settings
     from app.core.public_origin import configured_origin
+    from app.shared.runtime import is_cloud_run
 
     allowed = {_origin_of(item) for item in get_settings().cors_origins.split(",") if item.strip()}
     if configured_origin():
         allowed.add(_origin_of(configured_origin()))
-    elif not os.environ.get("K_SERVICE", "").strip():
+    elif not is_cloud_run():
         allowed.add(_origin_of(str(request.base_url)))
     allowed.discard("")
     return allowed
@@ -121,7 +120,6 @@ async def _admin_needs_mfa(session: AsyncSession, user: User) -> bool:
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
-AuthRequired = [Depends(get_current_user)]
 
 
 def get_actor_id(user: CurrentUser) -> str:

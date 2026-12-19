@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 from app.shared.threads import in_thread
@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
-from app.core.ids import new_id
+from app.core.ids import as_utc, new_id, utcnow
 from app.models import (
     Agent,
     Approval,
@@ -35,7 +35,7 @@ from app.core.enums import ActorType, AuditEvent
 from app.features.organization.org.services.access import permissions_for_role, resolve_permissions
 from app.features.execution.activity.services.audit_service import audit_service
 from app.features.identity.auth.services.auth_service import hash_password
-from app.features.mcp.servers.services.mcp_gateway import mcp_gateway
+from app.features.mcp.servers.services.mcp_gateway import load_org_mcp_snapshot, server_connected
 from app.features.mcp.servers.services.mcp_endpoint import ALLOWED_MCP_HOSTS
 from app.features.mcp.servers.services.mcp_remote import redact_url
 from app.features.identity.auth.services import mailer
@@ -52,13 +52,7 @@ ORG_STATUSES = {"active", "trial", "suspended"}
 WEBHOOK_FAILED = ("failed", "dead")
 
 
-def _aware(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value
-
+_aware = as_utc
 
 # Every gateway tools/call is evaluated exactly once, whatever the decision, and only a call held
 # for approval gets an Action row. So tool calls are counted from these audit events.
@@ -66,13 +60,13 @@ _DECIDED = (AuditLog.event == "policy_evaluated", AuditLog.source == "gateway_mc
 
 
 def _ago(days: float) -> datetime:
-    return datetime.now(timezone.utc) - timedelta(days=days)
+    return utcnow() - timedelta(days=days)
 
 
 def _utc(value: datetime) -> datetime:
-    aware = _aware(value)
+    aware = as_utc(value)
     assert aware is not None
-    return aware.astimezone(timezone.utc)
+    return aware
 
 
 class AdminService:
@@ -102,10 +96,14 @@ class AdminService:
             .select_from(WebhookDelivery)
             .where(WebhookDelivery.status.in_(WEBHOOK_FAILED), WebhookDelivery.updated_at >= _ago(1))
         )
-        mcp_errors = 0
-        for org_id in (await session.execute(select(Organization.id))).scalars():
-            snap = mcp_gateway.snapshot(org_id)
-            mcp_errors += max(0, int(snap["total"] or 0) - int(snap["connected"] or 0))
+        mcp_errors = int(
+            await session.scalar(
+                select(func.count())
+                .select_from(McpServer)
+                .where((McpServer.status != "active") | (McpServer.endpoint == "") | McpServer.endpoint.is_(None))
+            )
+            or 0
+        )
         return {
             "organizations": int(organizations or 0),
             "users": int(users or 0),
@@ -122,7 +120,6 @@ class AdminService:
     async def overview(self, session: AsyncSession) -> dict:
         from app.core import status as platform_status
 
-        await self._bind_all_mcp(session)
         stats = await self.stats(session)
         report = await platform_status.report()
         history = await platform_status.history(session, 30)
@@ -141,23 +138,87 @@ class AdminService:
         events = await self.list_events(session, limit=12)
         return {"stats": stats, "services": services, "events": events}
 
-    async def _bind_all_mcp(self, session: AsyncSession) -> None:
-        result = await session.execute(select(Organization.id))
-        for org_id in result.scalars():
-            await mcp_gateway.connect_organization(session, org_id)
-
     async def list_orgs(
         self, session: AsyncSession, *, limit: int | None = None, offset: int = 0
     ) -> list[dict]:
-        await self._bind_all_mcp(session)
         statement = select(Organization).order_by(Organization.created_at.asc(), Organization.id.asc())
         if limit is not None:
             statement = statement.limit(limit).offset(offset)
-        result = await session.execute(statement)
-        orgs = list(result.scalars().all())
+        orgs = list((await session.execute(statement)).scalars().all())
+        if not orgs:
+            return []
+        org_ids = [org.id for org in orgs]
+
+        async def _counts(model, *extra) -> dict[str, int]:
+            rows = (
+                await session.execute(
+                    select(model.organization_id, func.count())
+                    .where(model.organization_id.in_(org_ids), *extra)
+                    .group_by(model.organization_id)
+                )
+            ).all()
+            return {str(oid): int(cnt or 0) for oid, cnt in rows}
+
+        user_counts = await _counts(User)
+        agent_counts = await _counts(Agent)
+        tool_counts = await _counts(Tool)
+        call_counts = await _counts(AuditLog, *_DECIDED, AuditLog.created_at >= _ago(30))
+
+        server_rows = list(
+            (await session.scalars(select(McpServer).where(McpServer.organization_id.in_(org_ids)))).all()
+        )
+        servers_by_org: dict[str, list[McpServer]] = {}
+        for srv in server_rows:
+            servers_by_org.setdefault(srv.organization_id, []).append(srv)
+
+        last_runs = {
+            str(oid): moment
+            for oid, moment in (
+                await session.execute(
+                    select(Run.organization_id, func.max(Run.created_at))
+                    .where(Run.organization_id.in_(org_ids))
+                    .group_by(Run.organization_id)
+                )
+            ).all()
+            if moment is not None
+        }
+        last_seen = {
+            str(oid): moment
+            for oid, moment in (
+                await session.execute(
+                    select(Agent.organization_id, func.max(Agent.last_seen_at))
+                    .where(Agent.organization_id.in_(org_ids))
+                    .group_by(Agent.organization_id)
+                )
+            ).all()
+            if moment is not None
+        }
+
+        from app.features.mcp.servers.services.mcp_gateway import organization_mcp_snapshot
+
         rows = []
         for org in orgs:
-            rows.append(await self.org_snapshot(session, org))
+            org_servers = servers_by_org.get(org.id, [])
+            snap = organization_mcp_snapshot(org_servers)
+            mcp_status = snap["status"] if int(snap["total"] or 0) else "none"
+            moments = [_aware(item) for item in (last_runs.get(org.id), last_seen.get(org.id)) if item is not None]
+            rows.append(
+                {
+                    "id": org.id,
+                    "name": org.name,
+                    "status": org.status,
+                    "kind": account_kind(org.kind),
+                    "created_at": org.created_at,
+                    "user_count": user_counts.get(org.id, 0),
+                    "agent_count": agent_counts.get(org.id, 0),
+                    "tool_count": tool_counts.get(org.id, 0),
+                    "connection_count": len(org_servers),
+                    "mcp_status": mcp_status,
+                    "mcp_error_count": max(0, int(snap["total"] or 0) - int(snap["connected"] or 0)),
+                    "tool_calls_30d": call_counts.get(org.id, 0),
+                    "last_activity_at": max(moments) if moments else None,
+                }
+            )
         return rows
 
     async def org_snapshot(self, session: AsyncSession, org: Organization) -> dict:
@@ -174,7 +235,7 @@ class AdminService:
             )
             or 0
         )
-        snap = mcp_gateway.snapshot(org.id)
+        snap = await load_org_mcp_snapshot(session, org.id)
         mcp_status = snap["status"] if int(snap["total"] or 0) else "none"
         calls = await session.scalar(
             select(func.count())
@@ -215,10 +276,9 @@ class AdminService:
         )
         return int(users or 0), int(agents or 0)
 
-    async def org_health(self, session: AsyncSession, org: Organization) -> dict:
-        await mcp_gateway.connect_organization(session, org.id)
-        snap = mcp_gateway.snapshot(org.id)
-        summary = await self.org_snapshot(session, org)
+    async def org_health(self, session: AsyncSession, org: Organization, *, summary: dict | None = None) -> dict:
+        snap = await load_org_mcp_snapshot(session, org.id)
+        summary = summary if summary is not None else await self.org_snapshot(session, org)
         issues: list[str] = []
         agents = summary["agent_count"]
         policies = await session.scalar(
@@ -414,7 +474,6 @@ class AdminService:
         return [str(name) for name in result.scalars().all()]
 
     async def mcp_summary(self, session: AsyncSession) -> dict:
-        await self._bind_all_mcp(session)
         result = await session.execute(
             select(McpServer)
             .options(selectinload(McpServer.tools), selectinload(McpServer.organization))
@@ -426,11 +485,10 @@ class AdminService:
         errors = 0
         tools = 0
         for server in servers:
-            link = mcp_gateway.link_for(server.id)
             host = (urlparse(server.endpoint).hostname or "").lower()
             tool_count = len(server.tools or [])
             tools += tool_count
-            connected = bool(link and link.connected)
+            connected = server_connected(server)
             if connected:
                 healthy += 1
             else:
@@ -447,7 +505,7 @@ class AdminService:
                     "host": host,
                     # A marketplace host is approved for everyone; anything else an admin added.
                     "source": "marketplace" if host in ALLOWED_MCP_HOSTS else "custom",
-                    "error": None if connected else (link.error if link else "Disconnected"),
+                    "error": None if connected else "Disconnected",
                 }
             )
         return {
@@ -662,14 +720,23 @@ class AdminService:
 
         from app.features.policy.policies.services.policy_llm import policy_model_status
 
-        def present(name: str) -> bool:
-            return bool(os.environ.get(name, "").strip())
+        def present(name: str, fallback: str = "") -> bool:
+            return bool((os.environ.get(name) or fallback or "").strip())
 
-        admins = [user for user in await self.list_users(session) if user.is_platform_admin]
+        admins = list(
+            (
+                await session.execute(
+                    select(User)
+                    .options(selectinload(User.organization), selectinload(User.employee))
+                    .where(User.is_platform_admin.is_(True))
+                    .order_by(User.created_at.asc(), User.id.asc())
+                )
+            ).scalars().all()
+        )
         sender = (settings.resend_from or "").strip()
         return {
-            "revision": os.environ.get("K_REVISION", "local"),
-            "service": os.environ.get("K_SERVICE", "local"),
+            "revision": os.environ.get("K_REVISION") or settings.k_revision or "local",
+            "service": os.environ.get("K_SERVICE") or settings.k_service or "local",
             "cors_origins": [item.strip() for item in settings.cors_origins.split(",") if item.strip()],
             "webauthn_rp_id": (settings.webauthn_rp_id or "").strip() or "per origin",
             "session_ttl_days": settings.session_ttl_days,
@@ -679,14 +746,16 @@ class AdminService:
                 "from_domain": sender.rsplit("@", 1)[-1].rstrip(">") if "@" in sender else "",
             },
             "sign_in": {
-                "google": present("GATEWAY_GOOGLE_OAUTH_CLIENT_ID"),
-                "github": present("GATEWAY_GITHUB_OAUTH_CLIENT_ID"),
                 "seed_email": bool((settings.seed_user_email or "").strip()),
             },
+            "mcp_oauth": {
+                "google": present("GATEWAY_GOOGLE_OAUTH_CLIENT_ID", settings.gateway_google_oauth_client_id),
+                "github": present("GATEWAY_GITHUB_OAUTH_CLIENT_ID", settings.gateway_github_oauth_client_id),
+            },
             "secrets": {
-                "kms_key": present("GATEWAY_KMS_KEY"),
-                "origin_auth": present("ORIGIN_AUTH_SECRET"),
-                "console_proxy": present("CONSOLE_PROXY_SECRET"),
+                "kms_key": present("GATEWAY_KMS_KEY", settings.gateway_kms_key),
+                "origin_auth": present("ORIGIN_AUTH_SECRET", settings.origin_auth_secret),
+                "console_proxy": present("CONSOLE_PROXY_SECRET", settings.console_proxy_secret),
                 "redis_ca": bool(os.environ.get("REDIS_CA_PATH", "").strip()) or present("REDIS_CA"),
             },
             "admins": admins,
@@ -835,42 +904,15 @@ class AdminService:
         password: str,
         organization: str | None = None,
     ) -> User:
-        """Public sign-up. With an organization name the account is a team the new user owns;
-        otherwise it is personal."""
-        org_name = (organization or "").strip()
-        kind = "organization" if org_name else "personal"
-        employee = await self.create_member(
+        from app.features.identity.auth.services.auth_service import auth_service
+
+        return await auth_service.register_self(
             session,
-            organization=None,
-            org_name=org_name or name.strip() or "Personal",
-            email=email,
             name=name,
+            email=email,
             password=password,
-            title="Owner",
-            role="admin",
-            permissions=None,
-            status="active",
-            agent_ids=[],
-            mcp_server_ids=[],
-            kind=kind,
-            self_service=True,
+            organization=organization,
         )
-        user = employee.user
-        if user is None:
-            raise HTTPException(http_status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to create account")
-        loaded = await session.execute(
-            select(User).options(selectinload(User.organization)).where(User.id == user.id)
-        )
-        account = loaded.scalar_one()
-        await audit_service.log(
-            session,
-            event="org_registered",
-            actor_type=ActorType.USER,
-            actor_id=account.id,
-            organization_id=account.organization_id,
-            payload={"kind": kind},
-        )
-        return account
 
 
 admin_service = AdminService()

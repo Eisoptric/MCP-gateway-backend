@@ -25,9 +25,6 @@ class PageParams:
     def apply(self, statement):
         return statement.limit(self.limit).offset(self.offset)
 
-    def slice(self, items: list) -> list:
-        return items[self.offset : self.offset + self.limit]
-
 
 def page_params(
     limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = DEFAULT_LIMIT,

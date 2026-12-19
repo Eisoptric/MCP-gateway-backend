@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.core.ids import new_id
 from app.models import McpServer, Tool, User
 from app.core.enums import ToolStatus, ToolType
-from app.features.mcp.servers.services.mcp_endpoint import require_mcp_endpoint, split_url_credential
+from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_endpoint, split_url_credential
 from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
 from app.features.mcp.servers.services.mcp_hosts import organization_hosts
 from app.features.mcp.servers.services.mcp_grant import read_grant, write_grant
@@ -58,7 +58,7 @@ class McpConnectService:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Put the API key in the authorization field, not the URL")
             authorization = url_key
         approved = await organization_hosts(session, user.organization_id)
-        url = require_mcp_endpoint(url, approved)
+        url = await async_require_mcp_endpoint(url, approved)
         existing = await session.scalar(
             select(McpServer).where(
                 McpServer.organization_id == user.organization_id,
@@ -118,7 +118,7 @@ class McpConnectService:
         if not server.endpoint:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "MCP server has no endpoint")
         approved = await organization_hosts(session, server.organization_id)
-        url = require_mcp_endpoint(server.endpoint, approved)
+        url = await async_require_mcp_endpoint(server.endpoint, approved)
         from app.features.mcp.oauth.services.mcp_oauth import mcp_oauth
 
         secret = await mcp_oauth.authorization_for(session, server)

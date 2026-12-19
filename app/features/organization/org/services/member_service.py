@@ -135,10 +135,11 @@ class MemberService:
         employee: Employee,
         *,
         organization_id: str,
-        agent_ids: list[str] | None,
-        mcp_server_ids: list[str] | None,
+        agent_ids: list[str] | None = None,
+        mcp_server_ids: list[str] | None = None,
+        resolved: tuple[list[Agent] | None, list[McpServer] | None] | None = None,
     ) -> None:
-        agents, servers = await self._resolve_assignments(
+        agents, servers = resolved if resolved is not None else await self._resolve_assignments(
             session, organization_id=organization_id, agent_ids=agent_ids, mcp_server_ids=mcp_server_ids
         )
         if agents is not None:
@@ -156,25 +157,56 @@ class MemberService:
         agent_ids: list[str] | None,
         mcp_server_ids: list[str] | None,
     ) -> tuple[list[Agent] | None, list[McpServer] | None]:
-        """Look every id up. Raises 404 without changing anything."""
+        """Look every id up in batch. Raises 404 without changing anything."""
         agents: list[Agent] | None = None
         if agent_ids is not None:
+            found_agents = (
+                {
+                    item.id: item
+                    for item in (
+                        await session.scalars(
+                            select(Agent).where(Agent.id.in_(set(agent_ids)), Agent.organization_id == organization_id)
+                        )
+                    ).all()
+                }
+                if agent_ids
+                else {}
+            )
             agents = []
+            seen_agents: set[str] = set()
             for agent_id in agent_ids:
-                agent = await session.get(Agent, agent_id)
-                if agent is None or agent.organization_id != organization_id:
+                agent = found_agents.get(agent_id)
+                if agent is None:
                     raise HTTPException(status.HTTP_404_NOT_FOUND, f"Agent not found: {agent_id}")
-                agents.append(agent)
+                if agent_id not in seen_agents:
+                    seen_agents.add(agent_id)
+                    agents.append(agent)
         servers: list[McpServer] | None = None
         if mcp_server_ids is not None:
+            found_servers = (
+                {
+                    item.id: item
+                    for item in (
+                        await session.scalars(
+                            select(McpServer).where(
+                                McpServer.id.in_(set(mcp_server_ids)),
+                                McpServer.organization_id == organization_id,
+                            )
+                        )
+                    ).all()
+                }
+                if mcp_server_ids
+                else {}
+            )
             servers = []
+            seen_servers: set[str] = set()
             for server_id in mcp_server_ids:
-                server = await session.get(McpServer, server_id)
-                if server is None or server.organization_id != organization_id:
-                    raise HTTPException(
-                        status.HTTP_404_NOT_FOUND, f"MCP server not found: {server_id}"
-                    )
-                servers.append(server)
+                server = found_servers.get(server_id)
+                if server is None:
+                    raise HTTPException(status.HTTP_404_NOT_FOUND, f"MCP server not found: {server_id}")
+                if server_id not in seen_servers:
+                    seen_servers.add(server_id)
+                    servers.append(server)
         return agents, servers
 
     async def invite(
@@ -269,14 +301,12 @@ class MemberService:
         agent_ids: list[str] | None,
         mcp_server_ids: list[str] | None,
     ) -> None:
-        for agent_id in agent_ids or []:
-            agent = await session.get(Agent, agent_id)
-            if agent is None or agent.organization_id != organization_id:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, f"Agent not found: {agent_id}")
-        for server_id in mcp_server_ids or []:
-            server = await session.get(McpServer, server_id)
-            if server is None or server.organization_id != organization_id:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, f"MCP server not found: {server_id}")
+        await self._resolve_assignments(
+            session,
+            organization_id=organization_id,
+            agent_ids=agent_ids,
+            mcp_server_ids=mcp_server_ids,
+        )
 
     async def revoke_invite(
         self, session: AsyncSession, organization_id: str, invite_id: str
@@ -416,9 +446,8 @@ class MemberService:
                     "Organization must keep at least one admin",
                 )
 
-        # Checked before the role or status changes below. A refused request is still committed,
-        # so a 404 here after those changes would save them without revoking the member's tokens.
-        await self._resolve_assignments(
+        # Checked before the role or status changes below so a 404 aborts cleanly before mutation.
+        resolved = await self._resolve_assignments(
             session, organization_id=org_id, agent_ids=agent_ids, mcp_server_ids=mcp_server_ids
         )
 
@@ -438,8 +467,7 @@ class MemberService:
             session,
             employee,
             organization_id=org_id,
-            agent_ids=agent_ids,
-            mcp_server_ids=mcp_server_ids,
+            resolved=resolved,
         )
         if agent_edit_ids is not None:
             assigned = {agent.id for agent in employee.agents}

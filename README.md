@@ -84,7 +84,7 @@ Agent wallets and x402 payments were part of this loop earlier. Migration `039_d
 
 ### Layout
 
-Code is grouped by feature, then by function. A function keeps its own `models/`, `services/`, `controllers/` and, in most cases, `routes/`.
+Code is grouped by feature, then by function. Each function keeps its own `models/`, `services/`, and `controllers/`.
 
 ```
 app/
@@ -108,7 +108,7 @@ app/
     webhooks/      endpoints, deliveries, background worker
 ```
 
-`app/main.py` mounts each function router. HTTP handlers live in `controllers/`; `routes/` is the mount point. Postgres schema changes are Alembic migrations in `alembic/versions/`.
+`app/main.py` mounts each function router directly from `controllers/`. Postgres schema changes are Alembic migrations in `alembic/versions/`.
 
 ## Quick start
 

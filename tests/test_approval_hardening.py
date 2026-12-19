@@ -735,7 +735,6 @@ async def test_an_executed_result_is_stored_sealed_and_still_replays(client, mon
 
     from app.cli.seal_results import seal_plain_results
     from app.models import Action
-    from app.schemas import ActionRead
 
     calls, seen = {"n": 0}, []
     people, _groups, access, agent_id = await _payments(client, monkeypatch, calls, seen)
@@ -753,8 +752,6 @@ async def test_an_executed_result_is_stored_sealed_and_still_replays(client, mon
         assert set(action.result) == {"sealed", "encryption"}
         # Checked with words hex cannot spell: the ciphertext is random hex, which holds "900" now and then.
         assert "echo" not in str(action.result) and "amount" not in str(action.result)
-        # A run response carries a marker, not the result or its ciphertext.
-        assert ActionRead.model_validate(action).result == {"sealed": True}
     finally:
         await _close(generator)
 

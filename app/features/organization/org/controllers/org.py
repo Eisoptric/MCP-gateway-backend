@@ -25,26 +25,13 @@ from app.core.enums import AuditEvent
 from app.features.execution.activity.services.change_log import record_change
 from app.features.mcp.servers.controllers.mcp_servers import serialize_mcp_server
 from app.features.organization.org.services.mapping_service import mapping_service
-from app.features.mcp.servers.services.mcp_gateway import mcp_gateway
+from app.features.mcp.servers.services.mcp_gateway import load_org_mcp_snapshot, organization_mcp_snapshot
 from app.features.organization.org.services.member_service import member_service
 from app.features.identity.auth.services.photo import clean_photo
-from app.features.organization.org.services.organization_service import serialize_organization
+from app.features.organization.org.services.organization_service import serialize_org_user, serialize_organization
 from app.shared.pagination import Page
 
 router = APIRouter(prefix="/org", tags=["org"])
-
-
-def serialize_org_user(employee: Employee) -> OrgUserRead:
-    user = employee.user
-    return OrgUserRead(
-        id=employee.id,
-        user_id=employee.user_id,
-        email=user.email if user is not None else "",
-        name=user.name if user is not None else "",
-        title=employee.title,
-        role=employee.role,
-        status=employee.status,
-    )
 
 
 def serialize_member(employee: Employee) -> MemberRead:
@@ -100,15 +87,19 @@ async def get_org(session: SessionDep, user: CurrentUser):
     # The same access GET /agents and GET /mcp-servers ask for. An agent carries its instructions,
     # so a member with no agent access must not receive them through the workspace summary.
     agents, servers = [], []
+    raw_servers = None
     if allows(permissions, "agents", "read"):
         agents = [
             serialize_agent(agent)
             for agent in await mapping_service.list_org_agents(session, user.organization_id)
         ]
-        servers = [
-            serialize_mcp_server(server)
-            for server in await mapping_service.list_org_mcp_servers(session, user.organization_id)
-        ]
+        raw_servers = await mapping_service.list_org_mcp_servers(session, user.organization_id)
+        servers = [serialize_mcp_server(server) for server in raw_servers]
+    snapshot = (
+        organization_mcp_snapshot(raw_servers)
+        if raw_servers is not None
+        else await load_org_mcp_snapshot(session, user.organization_id)
+    )
     return OrgWorkspaceRead(
         organization=serialize_organization(org),
         catalog=permission_catalog(),
@@ -116,7 +107,7 @@ async def get_org(session: SessionDep, user: CurrentUser):
         agents=agents,
         mcp_servers=servers,
         users=users,
-        mcp_gateway=McpGatewayRead.model_validate(mcp_gateway.snapshot(user.organization_id)),
+        mcp_gateway=McpGatewayRead.model_validate(snapshot),
     )
 
 

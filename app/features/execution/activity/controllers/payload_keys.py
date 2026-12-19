@@ -9,8 +9,6 @@ from app.features.identity.auth.controllers.deps import CurrentUser, SessionDep,
 
 router = APIRouter(prefix="/org/payload-keys", tags=["payload-keys"])
 
-_SECRET_FIELDS = {"recovery_key", "private_key", "dek", "org_private_key", "member_private_key", "password"}
-
 
 # Upper bounds for what a client may send. Each is several times the largest real value (an
 # ML-KEM-1024 public key is 3,136 hex characters, a wrapped private key under 10,000), so they
@@ -120,12 +118,6 @@ class TransferBody(BaseModel):
     user_id: str = Field(max_length=_ID)
 
 
-def _no_secrets(body: BaseModel) -> None:
-    leaked = _SECRET_FIELDS.intersection(getattr(body, "model_fields_set", set()))
-    if leaked:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Private key material is not accepted")
-
-
 @router.get("/backup")
 async def latest_backup(session: SessionDep, user: CurrentUser, _team: TeamWrite):
     from sqlalchemy import select
@@ -166,7 +158,6 @@ async def payload_key_status(session: SessionDep, user: CurrentUser):
 
 @router.post("")
 async def create_payload_key(body: CreateOrgKeyBody, session: SessionDep, user: CurrentUser, _team: TeamWrite):
-    _no_secrets(body)
     row = await keys.create_org_key(
         session,
         organization_id=user.organization_id,
@@ -179,7 +170,6 @@ async def create_payload_key(body: CreateOrgKeyBody, session: SessionDep, user: 
 
 @router.post("/member")
 async def register_member(body: MemberKeyBody, request: Request, session: SessionDep, user: CurrentUser):
-    _no_secrets(body)
     # The console registers a key right after sign-in. Anything later needs the password again, so
     # a stolen session alone cannot replace a member's key.
     from app.features.identity.auth.controllers.session_cookie import COOKIE_NAME
@@ -256,7 +246,6 @@ async def key_audit(
 
 @router.post("/envelopes")
 async def create_envelope(body: EnvelopeBody, session: SessionDep, user: CurrentUser, _team: TeamWrite):
-    _no_secrets(body)
     row = await keys.add_envelope(
         session,
         organization_id=user.organization_id,
@@ -316,7 +305,6 @@ class MemberRewrapBody(BaseModel):
 
 @router.post("/member/rewrap")
 async def member_rewrap(body: MemberRewrapBody, session: SessionDep, user: CurrentUser):
-    _no_secrets(body)
     changed = await keys.grant_recipient_wraps(
         session,
         organization_id=user.organization_id,
@@ -367,7 +355,6 @@ async def rotation_pending(
 
 @router.post("/rotate/batch")
 async def rotate_batch(body: RewrapBody, session: SessionDep, user: CurrentUser, _team: TeamWrite):
-    _no_secrets(body)
     changed = await keys.rewrap_batch(
         session,
         organization_id=user.organization_id,

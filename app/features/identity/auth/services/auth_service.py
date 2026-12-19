@@ -232,10 +232,6 @@ class AuthService:
             await session.flush()
         return user
 
-    async def login(self, session: AsyncSession, email: str, password: str) -> tuple[str, User]:
-        user = await self.authenticate(session, email, password)
-        return await self.issue_session(session, user)
-
     async def issue_session(
         self,
         session: AsyncSession,
@@ -273,14 +269,10 @@ class AuthService:
         record.revoked_at = utcnow()
         await session.flush()
 
-    async def update_profile(self, session: AsyncSession, user: User, *, name: str, email: str) -> User:
+    async def update_profile(self, session: AsyncSession, user: User, *, name: str) -> User:
         cleaned = name.strip()
         if not cleaned or len(cleaned) > 255:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Name is required")
-        normalized = email.strip().lower()
-        domain = normalized.split("@")[-1] if "@" in normalized else ""
-        if not domain or "." not in domain or " " in normalized:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Email is invalid")
         user.name = cleaned
         await session.flush()
         return user
@@ -366,19 +358,6 @@ class AuthService:
         await session.flush()
         return code
 
-    async def discard_password_reset(self, session: AsyncSession, email: str) -> None:
-        normalized = email.strip().lower()
-        result = await session.execute(
-            select(PasswordReset)
-            .where(PasswordReset.email == normalized, PasswordReset.used_at.is_(None))
-            .order_by(PasswordReset.created_at.desc())
-            .limit(1)
-        )
-        record = result.scalar_one_or_none()
-        if record is not None:
-            await session.delete(record)
-            await session.flush()
-
     async def reset_password(
         self,
         session: AsyncSession,
@@ -403,16 +382,27 @@ class AuthService:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
         from app.features.identity.auth.services.attempts import reserve_attempt
 
+        record_id = record.id
         used = await reserve_attempt(session, record, "attempts", RESET_CODE_CEILING)
         if used is None or not await in_thread(verify_password, code.strip(), record.code_hash):
             if used is None or used >= RESET_CODE_CEILING:
-                record.used_at = now
-            await session.flush()
+                from sqlalchemy import update
+
+                from app.db.database import error_side_effect
+
+                async with error_side_effect(session) as target:
+                    await target.execute(
+                        update(PasswordReset).where(PasswordReset.id == record_id).values(used_at=now)
+                    )
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
         user = await self._active_user(session, normalized)
         if user is None:
-            record.used_at = now
-            await session.flush()
+            from sqlalchemy import update
+
+            from app.db.database import error_side_effect
+
+            async with error_side_effect(session) as target:
+                await target.execute(update(PasswordReset).where(PasswordReset.id == record_id).values(used_at=now))
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
         user.password_hash = await in_thread(hash_password, password)
         record.used_at = now
@@ -528,5 +518,95 @@ class AuthService:
             payload={"email": user.email, "via": "seed_email_signup"},
         )
         return True
+
+    async def register_self(
+        self,
+        session: AsyncSession,
+        *,
+        name: str,
+        email: str,
+        password: str,
+        organization: str | None = None,
+    ) -> User:
+        """Public self-service sign-up. With an organization name the account creates a team
+        workspace owned by the new user; otherwise it creates a personal workspace."""
+        from app.core.enums import ActorType
+        from app.features.execution.activity.services.audit_service import audit_service
+        from app.features.organization.org.services.access import permissions_for_role
+        from app.features.organization.org.services.member_service import (
+            member_service,
+            require_password_policy,
+        )
+        from app.features.policy.policies.services.default_policy import ensure_default_policy
+        from app.models import Employee, Organization
+
+        normalized = email.strip().lower()
+        cleaned_name = name.strip() or normalized
+        if not normalized:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Email is required")
+        require_password_policy(password)
+        existing = await session.execute(select(User).where(User.email == normalized))
+        if existing.scalar_one_or_none() is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
+        password_hash = await in_thread(hash_password, password)
+
+        org_name = (organization or "").strip()
+        kind = "organization" if org_name else "personal"
+        org = Organization(
+            id=new_id("org"),
+            name=org_name or cleaned_name or "Personal",
+            status="active",
+            kind=kind,
+        )
+        session.add(org)
+        await session.flush()
+        await ensure_default_policy(session, org.id)
+
+        user = User(
+            id=new_id("user"),
+            organization_id=org.id,
+            email=normalized,
+            name=cleaned_name,
+            password_hash=password_hash,
+            status="active",
+            is_platform_admin=False,
+        )
+        session.add(user)
+        await session.flush()
+        employee = Employee(
+            id=new_id("emp"),
+            organization_id=org.id,
+            user_id=user.id,
+            title="Owner",
+            role="admin",
+            permissions=permissions_for_role("admin"),
+            status="active",
+        )
+        session.add(employee)
+        await session.flush()
+        loaded_emp = await member_service.load_member(session, employee.id)
+        if loaded_emp is None:
+            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to create member")
+        await member_service._set_assignments(
+            session,
+            loaded_emp,
+            organization_id=org.id,
+            agent_ids=[],
+            mcp_server_ids=None,
+        )
+        loaded = await session.execute(
+            select(User).options(selectinload(User.organization)).where(User.id == user.id)
+        )
+        account = loaded.scalar_one()
+        await audit_service.log(
+            session,
+            event="org_registered",
+            actor_type=ActorType.USER,
+            actor_id=account.id,
+            organization_id=account.organization_id,
+            payload={"kind": kind},
+        )
+        return account
+
 
 auth_service = AuthService()

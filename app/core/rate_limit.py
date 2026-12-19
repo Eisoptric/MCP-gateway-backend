@@ -38,7 +38,7 @@ return count
 
 def behind_cloudflare() -> bool:
     """CF-Connecting-IP is only meaningful when every request must carry the Cloudflare origin secret."""
-    return bool(os.environ.get("ORIGIN_AUTH_SECRET", "").strip())
+    return bool((os.environ.get("ORIGIN_AUTH_SECRET") or get_settings().origin_auth_secret or "").strip())
 
 
 CONSOLE_AUTH_HEADER = "x-eisoptric-console-auth"
@@ -46,9 +46,10 @@ CONSOLE_CLIENT_IP_HEADER = "x-eisoptric-client-ip"
 
 
 def _console_secret_ok(presented: str) -> bool:
+    cfg = get_settings()
     accepted = [
-        os.environ.get("CONSOLE_PROXY_SECRET", "").strip(),
-        os.environ.get("CONSOLE_PROXY_SECRET_PREVIOUS", "").strip(),
+        (os.environ.get("CONSOLE_PROXY_SECRET") or cfg.console_proxy_secret or "").strip(),
+        (os.environ.get("CONSOLE_PROXY_SECRET_PREVIOUS") or cfg.console_proxy_secret_previous or "").strip(),
     ]
     digest = hashlib.sha256(presented.encode()).digest()
     return any(hmac.compare_digest(digest, hashlib.sha256(value.encode()).digest()) for value in accepted if value)

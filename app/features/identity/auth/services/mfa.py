@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import secrets
-from datetime import timedelta, timezone
+from datetime import timedelta
 
 from app.shared.threads import in_thread
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.db.database import error_side_effect, standalone_counter
 from app.features.identity.auth.services.attempts import reserve_attempt
-from app.core.ids import new_id, utcnow
+from app.core.ids import as_utc, new_id, utcnow
 from app.features.identity.auth.models.mfa import EmailCode, LoginChallenge, Passkey
 from app.features.identity.auth.services.auth_service import hash_password, hash_token, verify_password
 from app.features.identity.auth.services.throttle import consume
@@ -23,9 +24,7 @@ MAX_ATTEMPTS = 5
 
 
 def _as_utc(value):
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value
+    return as_utc(value)
 
 
 def _email(value: str) -> str:
@@ -91,12 +90,6 @@ class MfaService:
         )
         await session.flush()
         return code
-
-    async def discard_signup(self, session: AsyncSession, email: str) -> None:
-        record = await self._open_code(session, _email(email), "signup")
-        if record is not None:
-            await session.delete(record)
-            await session.flush()
 
     async def confirm_signup(
         self,
@@ -211,18 +204,6 @@ class MfaService:
         await session.flush()
         return current_code, next_code
 
-    async def discard_email_change(self, session: AsyncSession, user: User) -> None:
-        result = await session.execute(
-            select(EmailCode).where(
-                EmailCode.user_id == user.id,
-                EmailCode.purpose.in_(("email_current", "email_next")),
-                EmailCode.used_at.is_(None),
-            )
-        )
-        for record in result.scalars():
-            await session.delete(record)
-        await session.flush()
-
     async def confirm_email_change(
         self,
         session: AsyncSession,
@@ -247,13 +228,14 @@ class MfaService:
             or not self._code_ok(current, current_code, now)
             or not self._code_ok(nxt, next_code, now)
         ):
-            for record in (current, nxt):
-                if record is None:
-                    continue
-                used = reserved.get(record.id)
-                if used is None or used >= MAX_ATTEMPTS:
-                    record.used_at = now
-            await session.flush()
+            exhausted = [
+                record.id
+                for record in (current, nxt)
+                if record is not None and ((used := reserved.get(record.id)) is None or used >= MAX_ATTEMPTS)
+            ]
+            if exhausted:
+                async with error_side_effect(session) as target:
+                    await target.execute(update(EmailCode).where(EmailCode.id.in_(exhausted)).values(used_at=now))
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
         taken = await session.scalar(select(User).where(User.email == pending, User.id != user.id))
         current.used_at = now
@@ -406,13 +388,19 @@ class MfaService:
             if used is not None:
                 await login_code_failed(record.user_id)
             if used is None or used >= MAX_ATTEMPTS:
-                record.used_at = utcnow()
-            await session.flush()
+                record_id = record.id
+                async with error_side_effect(session) as target:
+                    await target.execute(
+                        update(LoginChallenge).where(LoginChallenge.id == record_id).values(used_at=utcnow())
+                    )
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
         user = await self._user(session, record.user_id)
         if user is None:
-            record.used_at = utcnow()
-            await session.flush()
+            record_id = record.id
+            async with error_side_effect(session) as target:
+                await target.execute(
+                    update(LoginChallenge).where(LoginChallenge.id == record_id).values(used_at=utcnow())
+                )
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
         further = await self._after_email(session, user)
         if further:
@@ -429,17 +417,22 @@ class MfaService:
         user = await self._user(session, record.user_id)
         if user is None or not (user.totp_enabled and user.totp_secret):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Verification code is incorrect or expired")
+        record_id = record.id
         used = await reserve_attempt(session, record, "attempts", MAX_ATTEMPTS)
         if used is None:
-            record.used_at = utcnow()
-            await session.flush()
+            async with error_side_effect(session) as target:
+                await target.execute(
+                    update(LoginChallenge).where(LoginChallenge.id == record_id).values(used_at=utcnow())
+                )
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Sign-in challenge is incorrect or expired")
         try:
             await verify_user_totp(session, user, code)
         except HTTPException:
             if used >= MAX_ATTEMPTS:
-                record.used_at = utcnow()
-            await session.flush()
+                async with error_side_effect(session) as target:
+                    await target.execute(
+                        update(LoginChallenge).where(LoginChallenge.id == record_id).values(used_at=utcnow())
+                    )
             raise
         record.used_at = utcnow()
         await session.flush()
@@ -518,11 +511,12 @@ class MfaService:
         now = utcnow()
         if record is None or _as_utc(record.expires_at) <= now or record.attempts >= MAX_ATTEMPTS:
             return None
+        record_id = record.id
         used = await reserve_attempt(session, record, "attempts", MAX_ATTEMPTS)
         if used is None or not await in_thread(verify_password, code.strip(), record.code_hash):
             if used is None or used >= MAX_ATTEMPTS:
-                record.used_at = now
-            await session.flush()
+                async with standalone_counter(session) as target:
+                    await target.execute(update(EmailCode).where(EmailCode.id == record_id).values(used_at=now))
             return None
         record.used_at = now
         await session.flush()

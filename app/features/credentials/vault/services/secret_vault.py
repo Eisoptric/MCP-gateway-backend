@@ -6,7 +6,6 @@ import logging
 import re
 import threading
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -152,22 +151,6 @@ async def delete_secret(session: AsyncSession, secret_id: str, organization_id: 
             # remove another tenant's entry. Leave it; it only holds that tenant's ciphertext.
             logger.warning("secret %s not deleted from Secret Manager: no organization given", secret_id)
     await _db_delete(session, secret_id)
-
-
-async def stored_ids(session: AsyncSession, secret_ids: list[str], organization_id: str = "") -> set[str]:
-    if not secret_ids:
-        return set()
-    project = _project()
-    if project:
-        found: set[str] = set()
-        if not organization_id:
-            return found
-        for secret_id in secret_ids:
-            if await asyncio.to_thread(_gcp_read, project, secret_id, organization_id):
-                found.add(secret_id)
-        return found
-    result = await session.scalars(select(SecretVault.id).where(SecretVault.id.in_(secret_ids)))
-    return set(result.all())
 
 
 async def _db_delete(session: AsyncSession, secret_id: str) -> None:

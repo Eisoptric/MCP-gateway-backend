@@ -16,13 +16,6 @@ employee_mcp_servers = Table(
     Column("mcp_server_id", String(64), ForeignKey("mcp_servers.id"), primary_key=True),
 )
 
-agent_mcp_servers = Table(
-    "agent_mcp_servers",
-    Base.metadata,
-    Column("agent_id", String(64), ForeignKey("agents.id"), primary_key=True),
-    Column("mcp_server_id", String(64), ForeignKey("mcp_servers.id"), primary_key=True),
-)
-
 agent_policies = Table(
     "agent_policies",
     Base.metadata,

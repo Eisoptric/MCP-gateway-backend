@@ -84,7 +84,7 @@ Agent 錢包與 x402 付款以前是這個迴圈的一部分。遷移 `039_drop_
 
 ### 目錄結構
 
-程式碼先依功能分組，再依職能分組。每個職能有自己的 `models/`、`services/`、`controllers/`，多數也有 `routes/`。
+程式碼先依功能分組，再依職能分組。每個職能有自己的 `models/`、`services/` 與 `controllers/`。
 
 ```
 app/
@@ -108,7 +108,7 @@ app/
     webhooks/      端點、傳送紀錄、背景 worker
 ```
 
-`app/main.py` 掛載每個職能的 router。HTTP handler 放在 `controllers/`；`routes/` 是掛載點。Postgres 的 schema 變更是 `alembic/versions/` 中的 Alembic 遷移。
+`app/main.py` 直接掛載每個職能 `controllers/` 中的 router。Postgres 的 schema 變更是 `alembic/versions/` 中的 Alembic 遷移。
 
 ## 快速開始
 

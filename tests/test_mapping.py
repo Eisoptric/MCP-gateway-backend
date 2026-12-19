@@ -3,8 +3,7 @@ async def test_me_includes_enterprise_employee_agents_and_mcp(client):
     assert me["id"] == "user_operator"
     assert me["profile_id"] == "org_default:user_operator"
     assert me["organization"]["id"] == "org_default"
-    assert me["enterprise"]["id"] == "org_default"
-    assert me["enterprise"]["name"] == me["organization"]["name"]
+    assert "enterprise" not in me
     assert me["employee"]["id"] == "emp_operator"
     assert me["employee"]["title"] == "Operator"
     assert {agent["id"] for agent in me["agents"]} >= {"agent_customer_ops", "agent_unmapped"}

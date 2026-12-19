@@ -202,7 +202,7 @@ async def test_streaming_messages_parses_anthropic_sse_deltas(model):
 
     model(answer)
     events = [item async for item in policy_llm.stream_chat([{"role": "user", "content": "hi"}])]
-    assert events == [("result", {"tools": []})]
+    assert events == [("think", "Inspecting tools."), ("result", {"tools": []})]
     assert seen["url"] == "https://api.anthropic.com/v1/messages"
     assert seen["body"]["stream"] is True
 

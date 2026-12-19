@@ -67,8 +67,6 @@ class ActorType(str, Enum):
 
 
 class AuditEvent(str, Enum):
-    RUN_CREATED = "run_created"
-    AGENT_STARTED = "agent_started"
     TOOL_REQUESTED = "tool_requested"
     POLICY_EVALUATED = "policy_evaluated"
     APPROVAL_REQUESTED = "approval_requested"
@@ -82,7 +80,6 @@ class AuditEvent(str, Enum):
     TOOL_EXECUTED = "tool_executed"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
-    PROMPT_UPDATED = "prompt_updated"
     CREDENTIAL_ACCESSED = "credential_accessed"
     CONTENT_REVEALED = "content_revealed"
     MCP_OAUTH_REFUSED = "mcp_oauth_refused"

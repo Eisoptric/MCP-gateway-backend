@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.enums import ApprovalStatus, ExecutionState, ExpiryPhase
@@ -50,7 +50,6 @@ class Approval(Base):
         ForeignKey("actions.id"), nullable=False, unique=True, index=True
     )
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False, index=True)
-    requested_amount: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )

@@ -89,7 +89,9 @@ class McpSessionHub:
             await _wait_for_redis(client)
         except Exception:
             await client.aclose()
-            if os.environ.get("K_SERVICE", "").strip():
+            from app.shared.runtime import is_cloud_run
+
+            if is_cloud_run():
                 raise
             logger.warning("MCP sessions staying in this process because Redis is unavailable")
             return
@@ -143,6 +145,18 @@ class McpSessionHub:
             xx=True,
         )
         await self._claim_owner(session_id, agent_id, client_id)
+        await self._redis.publish(
+            CHANNEL,
+            json.dumps(
+                {
+                    "kind": "bind",
+                    "session_id": session_id,
+                    "user_id": user_id,
+                    "agent_id": agent_id,
+                    "client_id": client_id,
+                }
+            ),
+        )
         return record
 
     @staticmethod
@@ -292,6 +306,13 @@ class McpSessionHub:
         record.touched = time.monotonic()
         return record
 
+    def _bind_local(self, session_id: str, user_id: str, agent_id: str, client_id: str) -> None:
+        record = self._items.get(session_id)
+        if record is None or record.user_id != user_id or record.client_id != client_id:
+            return
+        record.agent_id = agent_id
+        record.touched = time.monotonic()
+
     def _notify_local(self, agent_ids: list[str]) -> None:
         wanted = {agent_id for agent_id in agent_ids if agent_id}
         if not wanted:
@@ -336,6 +357,13 @@ class McpSessionHub:
                     kind = body.get("kind")
                     if kind == "notify":
                         self._notify_local(list(body.get("agent_ids") or []))
+                    elif kind == "bind":
+                        self._bind_local(
+                            str(body.get("session_id") or ""),
+                            str(body.get("user_id") or ""),
+                            str(body.get("agent_id") or ""),
+                            str(body.get("client_id") or ""),
+                        )
                     elif kind == "close":
                         self._close_local(str(body.get("session_id") or ""))
             except asyncio.CancelledError:

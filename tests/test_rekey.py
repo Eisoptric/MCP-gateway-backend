@@ -3,7 +3,7 @@
 import hashlib
 import os
 
-from app.features.execution.activity.services.zero_access import generate_mlkem, recovery_backup
+from tests.zero_access_client import generate_mlkem, recovery_backup
 
 
 def _verifier(password: str, email: str) -> str:

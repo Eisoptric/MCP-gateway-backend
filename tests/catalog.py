@@ -253,23 +253,14 @@ async def seed_test_catalog(session: AsyncSession) -> None:
     employee = await mapping_service.employee_for_user(session, user.id)
     if employee is None:
         return
-    result = await session.execute(
-        select(Agent)
-        .options(selectinload(Agent.mcp_servers))
-        .where(Agent.id == "agent_customer_ops")
-    )
-    mapped = result.scalar_one_or_none()
+    mapped = await session.get(Agent, "agent_customer_ops")
     servers = [
         server
         for spec in MCP_SERVERS
         if (server := await session.get(McpServer, spec["id"])) is not None
     ]
-    if mapped is not None:
-        if mapped not in employee.agents:
-            employee.agents.append(mapped)
-        for server in servers:
-            if server not in mapped.mcp_servers:
-                mapped.mcp_servers.append(server)
+    if mapped is not None and mapped not in employee.agents:
+        employee.agents.append(mapped)
     for server in servers:
         if server not in employee.mcp_servers:
             employee.mcp_servers.append(server)

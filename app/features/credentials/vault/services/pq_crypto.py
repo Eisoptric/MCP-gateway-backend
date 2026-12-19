@@ -89,7 +89,9 @@ def _mac(data: bytes) -> bytes:
         digest = hmac.HMAC(_root, hashes.SHA256())
         digest.update(data)
         return digest.finalize()
-    name = os.environ.get(_KMS_ENV, "").strip()
+    from app.core.config import get_settings
+
+    name = (os.environ.get(_KMS_ENV) or get_settings().gateway_kms_key or "").strip()
     if not name:
         raise RuntimeError(f"{_KMS_ENV} is required")
     response = _kms().mac_sign(request={"name": name, "data": data})
@@ -137,10 +139,6 @@ def _derive_content_key(organization_id: str) -> bytes:
     with _cache_lock:
         _content_keys[organization_id] = (time.monotonic() + _CONTENT_TTL_SECONDS, value)
     return value
-
-
-async def content_key_async(organization_id: str) -> bytes:
-    return await asyncio.to_thread(content_key, organization_id)
 
 
 async def warm_content_key(organization_id: str) -> None:
@@ -197,7 +195,12 @@ def join_bound(context: str, blob: str) -> str:
 
 def unbound_secrets_allowed() -> bool:
     """pq2 values carry no context. Accepted until GATEWAY_REQUIRE_BOUND_SECRETS is set after a reseal."""
-    return os.environ.get("GATEWAY_REQUIRE_BOUND_SECRETS", "").strip().lower() not in {"1", "true", "yes"}
+    from app.core.config import get_settings
+
+    raw = os.environ.get("GATEWAY_REQUIRE_BOUND_SECRETS")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() not in {"1", "true", "yes"}
+    return not get_settings().gateway_require_bound_secrets
 
 
 def _private(organization_id: str, user_id: str) -> MLKEM1024PrivateKey:

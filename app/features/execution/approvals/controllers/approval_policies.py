@@ -5,15 +5,28 @@ from pydantic import BaseModel, Field
 
 from app.features.execution.approvals.models.approval import ApprovalPolicy
 from app.features.execution.approvals.services.approval_policy_service import approval_policy_service
+from app.features.execution.approvals.services.expiration import save_window, window_minutes
 from app.features.identity.auth.controllers.deps import (
     ActorDep,
     CurrentUser,
     PoliciesRead,
     PoliciesWrite,
     SessionDep,
+    TeamRead,
+    TeamWrite,
 )
 
-router = APIRouter(prefix="/org/approval-policies", tags=["approval-policies"])
+router = APIRouter(prefix="/org", tags=["approval-policies"])
+
+
+class WindowRead(BaseModel):
+    pending_ttl_minutes: int
+    resubmit_ttl_minutes: int
+
+
+class WindowUpdate(BaseModel):
+    pending_ttl_minutes: int | None = None
+    resubmit_ttl_minutes: int | None = None
 
 
 # Groups one approval policy may name. Far above any real policy; it bounds the request.
@@ -89,13 +102,33 @@ def serialize_policy(policy: ApprovalPolicy) -> ApprovalPolicyRead:
     )
 
 
-@router.get("", response_model=list[ApprovalPolicyRead])
+@router.get("/approval-window", response_model=WindowRead)
+async def get_approval_window(session: SessionDep, member: TeamRead):
+    pending, resubmit = await window_minutes(session, member.organization_id)
+    return WindowRead(pending_ttl_minutes=pending, resubmit_ttl_minutes=resubmit)
+
+
+@router.patch("/approval-window", response_model=WindowRead)
+async def patch_approval_window(body: WindowUpdate, session: SessionDep, member: TeamWrite):
+    row = await save_window(
+        session,
+        member.organization_id,
+        pending_ttl_minutes=body.pending_ttl_minutes,
+        resubmit_ttl_minutes=body.resubmit_ttl_minutes,
+    )
+    return WindowRead(
+        pending_ttl_minutes=row.pending_ttl_minutes,
+        resubmit_ttl_minutes=row.resubmit_ttl_minutes,
+    )
+
+
+@router.get("/approval-policies", response_model=list[ApprovalPolicyRead])
 async def list_approval_policies(session: SessionDep, user: CurrentUser, _access: PoliciesRead):
     policies = await approval_policy_service.list_policies(session, user.organization_id)
     return [serialize_policy(item) for item in policies]
 
 
-@router.post("", response_model=ApprovalPolicyRead, status_code=201)
+@router.post("/approval-policies", response_model=ApprovalPolicyRead, status_code=201)
 async def create_approval_policy(
     body: ApprovalPolicyWrite,
     session: SessionDep,
@@ -118,7 +151,7 @@ async def create_approval_policy(
     return serialize_policy(policy)
 
 
-@router.patch("/{policy_id}", response_model=ApprovalPolicyRead)
+@router.patch("/approval-policies/{policy_id}", response_model=ApprovalPolicyRead)
 async def update_approval_policy(
     policy_id: str,
     body: ApprovalPolicyUpdate,

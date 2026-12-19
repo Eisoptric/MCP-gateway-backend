@@ -51,7 +51,6 @@ OPERATOR_ALIASES = {
     "ne": "ne",
     "!=": "ne",
 }
-OPERATORS = frozenset(OPERATOR_ALIASES.values())
 
 
 def bad_request(message: str) -> HTTPException:

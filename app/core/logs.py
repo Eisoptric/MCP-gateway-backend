@@ -35,10 +35,6 @@ _errors = logging.getLogger("gateway.error")
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime", "taskName", "color_message"}
 
 
-def current_request_id() -> str:
-    return request_id_var.get()
-
-
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         entry: dict = {
@@ -73,11 +69,15 @@ class TextFormatter(logging.Formatter):
 
 def configure_logging() -> None:
     """Send every logger to stdout in one format. Safe to call more than once."""
-    level_name = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+    from app.core.config import get_settings
+    from app.shared.runtime import is_cloud_run
+
+    cfg = get_settings()
+    level_name = (os.environ.get("LOG_LEVEL") or cfg.log_level or "INFO").strip().upper()
     level = logging.getLevelName(level_name) if level_name in logging._nameToLevel else logging.INFO
-    style = os.environ.get("LOG_FORMAT", "").strip().lower()
+    style = (os.environ.get("LOG_FORMAT") or cfg.log_format or "").strip().lower()
     if style not in {"json", "text"}:
-        style = "json" if os.environ.get("K_SERVICE", "").strip() else "text"
+        style = "json" if is_cloud_run() else "text"
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter() if style == "json" else TextFormatter())
     root = logging.getLogger()
@@ -102,7 +102,9 @@ def configure_logging() -> None:
 
 
 def _trace(scope: Scope) -> str:
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    from app.core.config import get_settings
+
+    project = (os.environ.get("GOOGLE_CLOUD_PROJECT") or get_settings().google_cloud_project or "").strip()
     if not project:
         return ""
     for key, value in scope.get("headers") or []:

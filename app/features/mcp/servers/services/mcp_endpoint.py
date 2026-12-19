@@ -156,6 +156,13 @@ def require_mcp_endpoint(url: str, extra_hosts: Collection[str] = ()) -> str:
     return url.strip()
 
 
+async def async_require_mcp_endpoint(url: str, extra_hosts: Collection[str] = ()) -> str:
+    """Offload DNS validation to a worker thread so socket.getaddrinfo never blocks the event loop."""
+    import asyncio
+
+    return await asyncio.to_thread(require_mcp_endpoint, url, extra_hosts)
+
+
 # Query parameter names that carry a credential, compared without case, "-" or "_".
 _CREDENTIAL_PARAMS = frozenset(
     {

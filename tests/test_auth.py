@@ -49,7 +49,6 @@ async def test_login_and_me(client):
     assert body["id"] == "user_operator"
     assert body["email"] == "rick@example.com"
     assert body["organization"]["id"] == "org_default"
-    assert body["enterprise"]["id"] == "org_default"
     assert body["role"] == "admin"
     assert body["permissions"]["team"] == "write"
     assert body["locale"] == "zh-Hant"

@@ -367,7 +367,46 @@ def _satisfy(expr: dict[str, Any]) -> dict[str, Any] | None:
                     return part
         return None
     if op == "not":
+        args = [item for item in expr.get("args") or [] if isinstance(item, dict)]
+        if len(args) == 1:
+            return _falsify(args[0])
         return {}
+    return None
+
+
+_NEGATED_OP = {"gt": "lte", "gte": "lt", "lt": "gte", "lte": "gt", "eq": "ne", "ne": "eq"}
+
+
+def _falsify(expr: dict[str, Any]) -> dict[str, Any] | None:
+    """Produce a concrete argument dict that makes expr evaluate to False (not None)."""
+    op = expr.get("op")
+    if op == "cmp":
+        field = str(expr.get("field") or "")
+        if not field:
+            return None
+        operator = str(expr.get("operator") or "eq")
+        neg = _NEGATED_OP.get(operator)
+        if neg is None:
+            return None
+        return {field: _sample(neg, expr.get("value"))}
+    if op == "not":
+        args = [item for item in expr.get("args") or [] if isinstance(item, dict)]
+        return _satisfy(args[0]) if len(args) == 1 else None
+    if op == "and":
+        for item in expr.get("args") or []:
+            if isinstance(item, dict):
+                part = _falsify(item)
+                if part is not None:
+                    return part
+        return None
+    if op == "or":
+        merged: dict[str, Any] = {}
+        for item in expr.get("args") or []:
+            part = _falsify(item) if isinstance(item, dict) else None
+            if part is None:
+                return None
+            merged.update(part)
+        return merged
     return None
 
 

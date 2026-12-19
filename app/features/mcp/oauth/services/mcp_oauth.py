@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, suppress
 import ipaddress
 import json
 import os
 import re
 import secrets
+import weakref
 from dataclasses import dataclass
 from datetime import timedelta
-from html import escape
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -18,14 +19,16 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.ids import new_id, utcnow
+from app.core.config import get_settings
+from app.core.ids import as_utc, new_id, utcnow
 from app.models import McpOAuthPending, McpServer, User
 from app.features.identity.auth.services.auth_service import hash_token
 from app.features.execution.activity.services.audit_service import audit_service
 from app.features.credentials.vault.services.credential_service import open_secret, seal
+from app.features.mcp.oauth.services.mcp_oauth_page import render_oauth_callback_page as _page
 from app.features.mcp.servers.services.mcp_grant import read_grant, write_grant
 from app.features.mcp.servers.services import mcp_endpoint as _endpoint_checks
-from app.features.mcp.servers.services.mcp_endpoint import require_mcp_endpoint
+from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_endpoint
 from app.features.mcp.servers.services.mcp_remote import McpUnauthorized, list_remote_tools
 from app.features.identity.oauth.services.oauth_service import pkce_s256
 
@@ -34,14 +37,48 @@ PENDING_TTL = timedelta(minutes=15)
 OUTCOME_TTL = timedelta(minutes=10)
 # What a refresh reads from the connection row, reloaded once the row is locked.
 _GRANT_COLUMNS = ("credential_id", "token_expires_at", "oauth_token_endpoint", "oauth_client_id", "oauth_resource")
-_refresh_locks: dict[str, asyncio.Lock] = {}
+_RELEASE_REDIS_LOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+
+_refresh_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 def _refresh_lock(server_id: str) -> asyncio.Lock:
-    """One lock per connection in this process. Dropped once nobody holds or waits for it."""
-    for key in [key for key, lock in _refresh_locks.items() if key != server_id and not lock.locked()]:
-        del _refresh_locks[key]
-    return _refresh_locks.setdefault(server_id, asyncio.Lock())
+    """One lock per connection in this process. Automatically reclaimed once no task holds or awaits it."""
+    lock = _refresh_locks.get(server_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _refresh_locks[server_id] = lock
+    return lock
+
+
+@asynccontextmanager
+async def _distributed_refresh_lock(server_id: str):
+    """Serialize token refreshes per server across tasks and (when Redis is configured) instances,
+    without holding a PostgreSQL FOR UPDATE lock across external HTTP calls."""
+    async with _refresh_lock(server_id):
+        from app.core.rate_limit import _redis_client, _use_redis
+
+        client = _redis_client() if _use_redis() else None
+        if client is None:
+            yield
+            return
+        key = f"gateway:mcp-refresh:{server_id}"
+        owner = secrets.token_hex(16)
+        acquired = False
+        try:
+            for _ in range(500):
+                if await client.set(key, owner, nx=True, ex=25):
+                    acquired = True
+                    break
+                await asyncio.sleep(0.05)
+        except Exception:
+            acquired = False
+        try:
+            yield
+        finally:
+            if acquired:
+                with suppress(Exception):
+                    await client.eval(_RELEASE_REDIS_LOCK_LUA, 1, key, owner)
 MAX_OAUTH_RESPONSE_BYTES = 256 * 1024
 BROWSER_COOKIE_PREFIX = "gateway_mcp_"
 CALLBACK_PATH = "/mcp-servers/oauth/callback"
@@ -66,7 +103,9 @@ def browser_cookie_domain(console_origin: str, api_origin: str) -> str | None:
     to the API host. A cookie for their common parent domain reaches the callback; the same host
     needs no Domain at all.
     """
-    override = os.environ.get("MCP_OAUTH_COOKIE_DOMAIN", "").strip().lstrip(".").lower()
+    override = (
+        os.environ.get("MCP_OAUTH_COOKIE_DOMAIN") or get_settings().mcp_oauth_cookie_domain
+    ).strip().lstrip(".").lower()
     if override:
         return override
     console = (urlparse(console_origin).hostname or "").lower().rstrip(".")
@@ -103,10 +142,7 @@ class Discovery:
     endpoint: str = ""
 
 
-def _aware(value):
-    if value.tzinfo is None:
-        return value.replace(tzinfo=utcnow().tzinfo)
-    return value
+_aware = as_utc
 
 
 def url_allowed(url: str) -> bool:
@@ -137,6 +173,10 @@ def url_allowed(url: str) -> bool:
     except HTTPException:
         return False
     return bool(found) and not any(_endpoint_checks.address_blocked(item) for item in found)
+
+
+async def async_url_allowed(url: str) -> bool:
+    return await asyncio.to_thread(url_allowed, url)
 
 
 def metadata_url(header: str) -> str:
@@ -173,7 +213,7 @@ def authorization_candidates(issuer: str) -> list[str]:
 
 
 async def _request(method: str, url: str, **kwargs: Any) -> httpx.Response:
-    if not url_allowed(url):
+    if not await async_url_allowed(url):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "MCP authorization URL is not allowed")
     from app.features.webhooks.services.destinations import pin_webhook_url
 
@@ -233,7 +273,7 @@ def _json(response: httpx.Response) -> dict[str, Any] | None:
 
 
 async def _get_json(url: str) -> dict[str, Any] | None:
-    if not url_allowed(url):
+    if not await async_url_allowed(url):
         return None
     return _json(await _request("GET", url, headers={"accept": "application/json"}))
 
@@ -251,7 +291,7 @@ async def discover(endpoint: str, www_authenticate: str) -> Discovery:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "This MCP server did not offer a sign-in page")
     issuers = resource_doc.get("authorization_servers")
     issuer = issuers[0] if isinstance(issuers, list) and issuers else ""
-    if not isinstance(issuer, str) or not url_allowed(issuer):
+    if not isinstance(issuer, str) or not await async_url_allowed(issuer):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "This MCP server did not offer a sign-in page")
     auth_doc = None
     for url in authorization_candidates(issuer):
@@ -266,9 +306,11 @@ async def discover(endpoint: str, www_authenticate: str) -> Discovery:
     issuer_value = issuer.rstrip("/")
     scope = granted_scope(issuer_value, scopes if isinstance(scopes, list) else [], endpoint)
     resource = str(resource_doc.get("resource") or endpoint).strip()
-    if not url_allowed(str(auth_doc["authorization_endpoint"])) or not url_allowed(str(auth_doc["token_endpoint"])):
+    if not await async_url_allowed(str(auth_doc["authorization_endpoint"])) or not await async_url_allowed(
+        str(auth_doc["token_endpoint"])
+    ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "This MCP server did not offer a sign-in page")
-    if registration and not url_allowed(registration):
+    if registration and not await async_url_allowed(registration):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "This MCP server did not offer a sign-in page")
     return Discovery(
         authorization_endpoint=str(auth_doc["authorization_endpoint"]),
@@ -283,7 +325,7 @@ async def discover(endpoint: str, www_authenticate: str) -> Discovery:
 
 def callback_origin(request_origin: str) -> str:
     """Use the configured public origin so both Cloud Run hostnames share one callback."""
-    configured = os.environ.get("PUBLIC_WS_URL", "").strip()
+    configured = (os.environ.get("PUBLIC_WS_URL") or get_settings().public_ws_url).strip()
     if configured.startswith("wss://"):
         configured = "https://" + configured.removeprefix("wss://")
     elif configured.startswith("ws://"):
@@ -299,8 +341,22 @@ GITHUB_ISSUER = "https://github.com/login/oauth"
 # Eisoptric's own OAuth apps. Each one is used only for the MCP hosts it was registered for, so a server
 # cannot borrow it just by naming that issuer in its metadata.
 _PRESET_CLIENTS = (
-    (GITHUB_ISSUER, "GATEWAY_GITHUB_OAUTH_CLIENT_ID", "GATEWAY_GITHUB_OAUTH_CLIENT_SECRET", ("api.githubcopilot.com",)),
-    (GOOGLE_ISSUER, "GATEWAY_GOOGLE_OAUTH_CLIENT_ID", "GATEWAY_GOOGLE_OAUTH_CLIENT_SECRET", (".googleapis.com",)),
+    (
+        GITHUB_ISSUER,
+        "GATEWAY_GITHUB_OAUTH_CLIENT_ID",
+        "gateway_github_oauth_client_id",
+        "GATEWAY_GITHUB_OAUTH_CLIENT_SECRET",
+        "gateway_github_oauth_client_secret",
+        ("api.githubcopilot.com",),
+    ),
+    (
+        GOOGLE_ISSUER,
+        "GATEWAY_GOOGLE_OAUTH_CLIENT_ID",
+        "gateway_google_oauth_client_id",
+        "GATEWAY_GOOGLE_OAUTH_CLIENT_SECRET",
+        "gateway_google_oauth_client_secret",
+        (".googleapis.com",),
+    ),
 )
 _G = "https://www.googleapis.com/auth/"
 # The scopes Eisoptric's Google app asks for, per MCP host: the least each marketplace card needs.
@@ -337,15 +393,17 @@ def _host_matches(endpoint: str, hosts: tuple[str, ...]) -> bool:
 
 def preset_client(issuer: str, endpoint: str = "") -> dict[str, str] | None:
     normalized = issuer.rstrip("/")
-    for known, client_id_env, client_secret_env, hosts in _PRESET_CLIENTS:
+    cfg = get_settings()
+    for known, client_id_env, client_id_attr, client_secret_env, client_secret_attr, hosts in _PRESET_CLIENTS:
         if normalized != known:
             continue
         if not _host_matches(endpoint, hosts):
             return None
-        client_id = os.environ.get(client_id_env, "").strip()
+        client_id = (os.environ.get(client_id_env) or getattr(cfg, client_id_attr, "")).strip()
         if not client_id:
             return None
-        return {"client_id": client_id, "client_secret": os.environ.get(client_secret_env, "").strip()}
+        client_secret = (os.environ.get(client_secret_env) or getattr(cfg, client_secret_attr, "")).strip()
+        return {"client_id": client_id, "client_secret": client_secret}
     return None
 
 
@@ -387,7 +445,7 @@ class McpOAuth:
         from app.features.mcp.servers.services.mcp_hosts import organization_hosts
 
         approved = await organization_hosts(session, user.organization_id)
-        url = require_mcp_endpoint(url, approved)
+        url = await async_require_mcp_endpoint(url, approved)
         if not _NONCE.match(nonce):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Sign-in nonce is invalid")
         try:
@@ -723,9 +781,8 @@ class McpOAuth:
         """
         from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
 
-        async with _refresh_lock(server.id):
-            # Other processes: the row lock makes them wait here, and the reload shows what they stored.
-            await session.refresh(server, attribute_names=_GRANT_COLUMNS, with_for_update=True)
+        async with _distributed_refresh_lock(server.id):
+            await session.refresh(server, attribute_names=_GRANT_COLUMNS)
             try:
                 grant = await read_grant(session, server, fresh=True)
             except SecretNeedsReconnect as exc:
@@ -736,38 +793,42 @@ class McpOAuth:
                 await self._audit_open(session, server, "upstream_mcp")
                 await session.commit()
                 return current
-            access = await self._exchange_refresh(session, server, grant)
-            # Also on failure: it releases the row for the next caller.
-            await session.commit()
-            return access
+            return await self._exchange_refresh(session, server, grant)
 
     async def _exchange_refresh(self, session: AsyncSession, server: McpServer, grant: dict[str, str]) -> str:
         refresh = grant["refresh_token"]
-        if not refresh or not server.oauth_token_endpoint or not server.oauth_client_id:
+        token_endpoint = server.oauth_token_endpoint
+        client_id = server.oauth_client_id
+        if not refresh or not token_endpoint or not client_id:
+            await session.commit()
             return ""
         await self._audit_open(session, server, "refresh")
         form = {
             "grant_type": "refresh_token",
             "refresh_token": refresh,
-            "client_id": server.oauth_client_id,
+            "client_id": client_id,
         }
         if server.oauth_resource:
             form["resource"] = server.oauth_resource
         if grant["client_secret"]:
             form["client_secret"] = grant["client_secret"]
+        # Release the DB transaction and pooled connection BEFORE waiting on external HTTP.
+        await session.commit()
         try:
-            token = await _token(server.oauth_token_endpoint, form)
+            token = await _token(token_endpoint, form)
         except HTTPException:
             return ""
         access = str(token.get("access_token") or "")
         if not access:
             return ""
+        await session.refresh(server, attribute_names=_GRANT_COLUMNS, with_for_update=True)
         rotated = str(token.get("refresh_token") or "")
         if rotated:
             grant["refresh_token"] = rotated
         grant["access_token"] = access
         server.token_expires_at = _expires_at(token)
         await write_grant(session, server, grant)
+        await session.commit()
         return access
 
     async def _audit_open(self, session: AsyncSession, server: McpServer, purpose: str) -> None:
@@ -819,35 +880,6 @@ async def _token(url: str, form: dict[str, str]) -> dict[str, Any]:
     if not access:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "MCP provider did not return an access token")
     return body or {}
-
-
-def _page(ok: bool, nonce: str, error: str, *, notify: bool = True) -> HTMLResponse:
-    from app.core.http_security import current_csp_nonce
-
-    # Escape "<" so text from an upstream error can never close the script element.
-    payload = json.dumps({"type": "gateway-mcp-oauth", "ok": ok, "nonce": nonce, "error": error}).replace("<", "\\u003c")
-    # Only the console that opened this window may read the result. postMessage takes one target
-    # origin, so it is sent once per allowed console origin and the others are dropped by the browser.
-    from app.core.config import get_settings
-
-    origins = [item.strip() for item in get_settings().cors_origins.split(",") if item.strip() and item.strip() != "*"]
-    targets = json.dumps(origins).replace("<", "\\u003c")
-    script_nonce = escape(current_csp_nonce())
-    title = "Connected" if ok else "Not connected"
-    note = "已連線，可以關閉這個視窗。" if ok else escape(error)
-    lead = "You can close this window." if ok else ""
-    return HTMLResponse(
-        f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>{title}</title></head>
-<body style="margin:0;background:#f7f7f5;color:#111110;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif">
-<main style="max-width:360px;margin:48px auto;padding:0 24px">
-<h1 style="font-size:18px;font-weight:600">{title}</h1>
-<p>{lead}</p>
-<p>{note}</p>
-</main>
-<script nonce="{script_nonce}">if ({"true" if notify else "false"} && window.opener) {{ for (const origin of {targets}) {{ try {{ window.opener.postMessage({payload}, origin); }} catch (e) {{}} }} }} window.close();</script>
-</body></html>"""
-    )
 
 
 mcp_oauth = McpOAuth()

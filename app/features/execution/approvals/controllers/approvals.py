@@ -17,7 +17,6 @@ router = APIRouter(prefix="/approvals", tags=["approvals"])
 
 
 async def serialize_approval(session, approval) -> ApprovalRead:
-    amount = approval.requested_amount
     decisions = list(getattr(approval, "decisions", None) or [])
     approved_count = sum(1 for item in decisions if item.decision == "approved")
     progress = await approval_service.requirement_progress(session, approval)
@@ -26,7 +25,6 @@ async def serialize_approval(session, approval) -> ApprovalRead:
         run_id=approval.run_id,
         action_id=approval.action_id,
         status=approval.state.value,
-        requested_amount=float(amount) if amount is not None else None,
         resolved_by=approval.resolved_by,
         created_at=approval.created_at,
         resolved_at=approval.resolved_at,

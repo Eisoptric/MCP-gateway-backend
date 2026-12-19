@@ -62,6 +62,7 @@ class EvaluationResult:
     policy_version: int | None = None
     matched_rule_id: str | None = None
     reason: str | None = None
+    reason_code: str = ""
     approval_policy_id: str | None = None
     # Other approval-required matches that name a different approval policy. These functions
     # cannot read approval policies, so evaluate_named picks the strictest of them afterwards.
@@ -118,16 +119,6 @@ def strict_number(value: Any) -> Decimal | None:
     return None
 
 
-def coerce_compare(left: Any, right: Any) -> tuple[Any, Any]:
-    """Kept for callers that only need comparable operands. Prefer compare()."""
-    if isinstance(left, bool) or isinstance(right, bool):
-        return left, right
-    numbers = strict_number(left), strict_number(right)
-    if numbers[0] is not None and numbers[1] is not None:
-        return numbers
-    return left, right
-
-
 def _text(value: str) -> str:
     return unicodedata.normalize("NFKC", value)
 
@@ -160,7 +151,7 @@ def _compare_text(op, left: str, right: str) -> bool | None:
 def compare(symbol: str, left: Any, right: Any) -> bool | None:
     """True or False when the operands compare cleanly, None when they cannot be compared.
 
-    None means the engine cannot tell. match_rule then treats a deny or approval rule as matched
+    None means the engine cannot tell. A deny or approval rule is then treated as matched
     and an allow rule as not matched, so a value the engine does not understand never loosens a
     restriction.
     """
@@ -274,13 +265,6 @@ def describe_condition(item: dict[str, Any]) -> str:
     return f"{field} {symbol} {rendered}"
 
 
-def describe_rule(rule: PolicyRule | Any) -> str:
-    conds = conditions_for(rule)
-    if not conds:
-        return getattr(rule, "condition", "") or "true"
-    return " AND ".join(describe_condition(item) for item in conds)
-
-
 def describe_reason(rule: PolicyRule | Any, arguments: dict[str, Any] | None = None) -> str:
     del arguments
     conds = conditions_for(rule)
@@ -315,11 +299,6 @@ def structured_truth(item: dict[str, Any], arguments: dict[str, Any]) -> bool | 
     return compare(symbol, arguments[field], item.get("value"))
 
 
-def evaluate_structured(item: dict[str, Any], arguments: dict[str, Any]) -> bool:
-    """Two-valued view for display and simulation: only a clean True counts."""
-    return structured_truth(item, arguments) is True
-
-
 def _atom_truth(condition: str, arguments: dict[str, Any]) -> bool | None:
     text = condition.strip()
     if not text or text.lower() in {"true", "*"}:
@@ -338,10 +317,6 @@ def condition_truth(condition: str, arguments: dict[str, Any]) -> bool | None:
     if not text:
         return True
     return _and(_atom_truth(part, arguments) for part in _AND_SPLIT.split(text))
-
-
-def evaluate_condition(condition: str, arguments: dict[str, Any]) -> bool:
-    return condition_truth(condition, arguments) is True
 
 
 def expr_truth(expr: dict[str, Any] | None, arguments: dict[str, Any]) -> bool | None:
@@ -366,10 +341,6 @@ def expr_truth(expr: dict[str, Any] | None, arguments: dict[str, Any]) -> bool |
     if op == "or":
         return _or(expr_truth(item, arguments) for item in args)
     return False
-
-
-def eval_expr(expr: dict[str, Any] | None, arguments: dict[str, Any]) -> bool:
-    return expr_truth(expr, arguments) is True
 
 
 def _restrictive(rule: PolicyRule | Any) -> bool:
@@ -403,14 +374,6 @@ def match_truth(rule: PolicyRule | Any, arguments: dict[str, Any], agent_id: str
     if _subject_excluded(rule, agent_id):
         return False
     return rule_truth(rule, arguments)
-
-
-def match_rule(rule: PolicyRule | Any, arguments: dict[str, Any], agent_id: str | None = None) -> bool:
-    """Whether the rule applies. A restriction the engine cannot rule out applies; an allow it cannot confirm does not."""
-    truth = match_truth(rule, arguments, agent_id)
-    if truth is None:
-        return _restrictive(rule)
-    return truth
 
 
 def _linked_approval_policy(rule: PolicyRule | Any) -> str | None:
@@ -491,7 +454,11 @@ def merge_results(results: list[EvaluationResult]) -> EvaluationResult:
         from app.core.config import get_settings
 
         if get_settings().policy_default_deny:
-            return EvaluationResult(decision=PolicyDecision.DENY, reason="沒有適用的 policy")
+            return EvaluationResult(
+                decision=PolicyDecision.DENY,
+                reason="No policy rule",
+                reason_code="no_policy_rule",
+            )
         return EvaluationResult(decision=PolicyDecision.ALLOW)
     # Most restrictive wins. Between equally restrictive opinions, one that names
     # an approval policy beats one that does not, so a generic approval from

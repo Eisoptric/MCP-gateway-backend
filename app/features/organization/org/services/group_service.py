@@ -177,20 +177,32 @@ class GroupService:
 
     async def _sole_group_of(self, session: AsyncSession, organization_id: str, group_id: str) -> list[str]:
         """Names of active approval policies whose only group is this one."""
-        names: list[str] = []
-        policies = await session.scalars(
-            select(ApprovalPolicy).where(
-                ApprovalPolicy.organization_id == organization_id,
-                ApprovalPolicy.status == "active",
-            )
-        )
-        for policy in policies.all():
-            required = list(
+        policies = list(
+            (
                 await session.scalars(
-                    select(ApprovalRequirement.group_id).where(ApprovalRequirement.approval_policy_id == policy.id)
+                    select(ApprovalPolicy).where(
+                        ApprovalPolicy.organization_id == organization_id,
+                        ApprovalPolicy.status == "active",
+                    )
+                )
+            ).all()
+        )
+        if not policies:
+            return []
+        policy_ids = [policy.id for policy in policies]
+        req_rows = (
+            await session.execute(
+                select(ApprovalRequirement.approval_policy_id, ApprovalRequirement.group_id).where(
+                    ApprovalRequirement.approval_policy_id.in_(policy_ids)
                 )
             )
-            groups = set(required) | ({policy.group_id} if policy.group_id else set())
+        ).all()
+        reqs_by_policy: dict[str, set[str]] = {}
+        for pid, gid in req_rows:
+            reqs_by_policy.setdefault(pid, set()).add(gid)
+        names: list[str] = []
+        for policy in policies:
+            groups = set(reqs_by_policy.get(policy.id, ())) | ({policy.group_id} if policy.group_id else set())
             if groups == {group_id}:
                 names.append(policy.name)
         return names
@@ -235,20 +247,26 @@ class GroupService:
             policy.group_id = None
             policy_ids.add(policy.id)
         await session.flush()
-        for policy_id in policy_ids:
-            policy = await session.get(ApprovalPolicy, policy_id)
-            if policy is None:
-                continue
-            remaining = list(
+        if policy_ids:
+            affected_policies = list(
+                (await session.scalars(select(ApprovalPolicy).where(ApprovalPolicy.id.in_(policy_ids)))).all()
+            )
+            remaining_rows = list(
                 (
                     await session.scalars(
-                        select(ApprovalRequirement).where(ApprovalRequirement.approval_policy_id == policy.id)
+                        select(ApprovalRequirement).where(ApprovalRequirement.approval_policy_id.in_(policy_ids))
                     )
                 ).all()
             )
-            policy.required_count = sum(int(item.required_count) for item in remaining) if remaining else 1
-            policy.version = (policy.version or 1) + 1
-            policy.updated_at = utcnow()
+            totals: dict[str, int] = {}
+            for item in remaining_rows:
+                totals[item.approval_policy_id] = totals.get(item.approval_policy_id, 0) + int(item.required_count)
+            now = utcnow()
+            for policy in affected_policies:
+                total = totals.get(policy.id, 0)
+                policy.required_count = total if total > 0 else 1
+                policy.version = (policy.version or 1) + 1
+                policy.updated_at = now
         session.expire(group, ["members"])
         await session.refresh(group, attribute_names=["members"])
         await session.delete(group)

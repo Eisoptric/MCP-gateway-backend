@@ -44,6 +44,13 @@ class McpOutcomeUnknown(McpTimeout):
         self.status_code = status.HTTP_502_BAD_GATEWAY
 
 
+class McpNotSent(HTTPException):
+    """Failed before any bytes left for the upstream (connect error, connect/pool timeout)."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status.HTTP_502_BAD_GATEWAY, detail)
+
+
 def redact(text: str, *secrets: str) -> str:
     """Remove credentials from text that may reach an error detail, a log or the audit trail."""
     cleaned = _SECRET_QUERY.sub(r"\1***", str(text or ""))
@@ -349,7 +356,9 @@ async def _rpc(
 def _transport_error(exc: httpx.HTTPError, method: str) -> HTTPException:
     # Never put str(exc) in the detail: it can carry the request URL, and SEC-API keys live in its query.
     kind = type(exc).__name__
-    if method == "tools/call" and not isinstance(exc, _NOT_SENT):
+    if isinstance(exc, _NOT_SENT):
+        return McpNotSent(f"Could not reach MCP server ({kind})")
+    if method == "tools/call":
         return McpTimeout(f"MCP server did not answer ({kind})")
     return HTTPException(status.HTTP_502_BAD_GATEWAY, f"Could not reach MCP server ({kind})")
 

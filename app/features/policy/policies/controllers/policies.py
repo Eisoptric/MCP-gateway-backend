@@ -139,8 +139,9 @@ async def delete_policy(
     policy_id: str, session: SessionDep, user: CurrentUser, _access: PoliciesWrite
 ):
     policy = await policy_service.get_policy(session, policy_id, user.organization_id)
-    await _record(session, user, AuditEvent.POLICY_DELETED, policy)
+    snapshot = {"policy_id": policy.id, "policy_name": policy.name, "status": policy.status, "version": policy.version}
     await policy_service.delete_policy(session, policy)
+    await record_change(session, user, AuditEvent.POLICY_DELETED, result=snapshot["policy_name"], **snapshot)
 
 
 @router.post("/{policy_id}/validate")
