@@ -21,7 +21,7 @@ Agents call one MCP endpoint. Eisoptric shows each agent only its tool set, chec
 
 MCP Gateway sits between AI agents and the MCP servers they use. An agent connects to Eisoptric instead of to each server, signs in with OAuth, and sees only the tools its organization put in its tool set. Every call is evaluated before anything reaches the upstream server.
 
-This repository is the API: a FastAPI app on Cloud Run with Postgres and Redis. The console at [console.eisoptric.com](https://console.eisoptric.com) is a separate repository ([MCP-gateway-frontend](https://github.com/eisoptric/MCP-gateway-frontend)), and [eisoptric.com](https://eisoptric.com) describes the product. Workbench, the desktop agent, can be pointed at MCP Gateway like any other MCP client.
+This repository is the API: a FastAPI app on Cloud Run with Postgres. The console at [console.eisoptric.com](https://console.eisoptric.com) is a separate repository ([MCP-gateway-frontend](https://github.com/eisoptric/MCP-gateway-frontend)), and [eisoptric.com](https://eisoptric.com) describes the product. Workbench, the desktop agent, can be pointed at MCP Gateway like any other MCP client.
 
 - **One endpoint per organization.** `POST /mcp` speaks MCP over HTTP (`initialize`, `tools/list`, `tools/call`). Each OAuth client that connects becomes an agent of the signed-in member.
 - **Default deny.** A tool that has rules but no matching rule is denied. A tool no policy has a rule for follows the agent's tool set: approval if the item is marked for approval, otherwise allowed. Anything else is denied.
@@ -62,7 +62,6 @@ flowchart LR
   end
   E -- "HTTPS" --> U["Upstream MCP servers"]
   API --> DB[("Postgres")]
-  API --> R[("Redis")]
   V -- "MAC sign" --> K["Cloud KMS"]
 ```
 
@@ -84,7 +83,7 @@ Agent wallets and x402 payments were part of this loop earlier. Migration `039_d
 
 ### Layout
 
-Code is grouped by feature, then by function. A function keeps its own `models/`, `services/`, `controllers/` and, in most cases, `routes/`.
+Code is grouped by feature, then by function. Each function keeps its own `models/`, `services/`, and `controllers/`.
 
 ```
 app/
@@ -108,7 +107,7 @@ app/
     webhooks/      endpoints, deliveries, background worker
 ```
 
-`app/main.py` mounts each function router. HTTP handlers live in `controllers/`; `routes/` is the mount point. Postgres schema changes are Alembic migrations in `alembic/versions/`.
+`app/main.py` mounts each function router directly from `controllers/`. Postgres schema changes are Alembic migrations in `alembic/versions/`.
 
 ## Quick start
 
@@ -116,27 +115,26 @@ This repo is the API. The console and the admin dashboard are separate repositor
 
 ### Requirements
 
-- Docker with Compose, for Postgres 16, Redis 7 and the API.
+- Docker with Compose, for Postgres 16 and the API.
 - A Cloud KMS HMAC key and Google credentials that may sign with it. On startup the API derives tenant keys through KMS (`GATEWAY_KMS_KEY`) and stops if it cannot. Only the test suite runs without it, with a fixed local key.
 
 ### Run
 
 ```bash
 cp .env.example .env
-# Fill in POSTGRES_PASSWORD and REDIS_PASSWORD (for example `openssl rand -hex 16`),
+# Fill in POSTGRES_PASSWORD (for example `openssl rand -hex 16`),
 # SEED_USER_EMAIL, RESEND_API_KEY and RESEND_FROM, and add GATEWAY_KMS_KEY.
 docker compose up --build
 ```
 
-Set `SEED_USER_EMAIL` in `.env`, then sign up at that address in the console. The emailed code proves the address, and the account becomes the platform admin if the platform has none yet. Sign-up sends the code through Resend, so `RESEND_API_KEY` and `RESEND_FROM` must be set. No admin password is ever configured. Compose refuses to start until `POSTGRES_PASSWORD` and `REDIS_PASSWORD` are set.
+Set `SEED_USER_EMAIL` in `.env`, then sign up at that address in the console. The emailed code proves the address, and the account becomes the platform admin if the platform has none yet. Sign-up sends the code through Resend, so `RESEND_API_KEY` and `RESEND_FROM` must be set. No admin password is ever configured. Compose refuses to start until `POSTGRES_PASSWORD` is set.
 
 - API: http://localhost:8000
 - Docs: http://localhost:8000/docs (closed on Cloud Run, or anywhere with `EXPOSE_API_DOCS=false`)
-- Health: `GET /health` answers `{"status":"ok"}` while the process is serving and checks nothing else, so a probe never fails because a dependency does. `GET /status` reports each service (API, database, and Redis when it is used); it always answers 200 and the result is in the body, reused for five seconds. `GET /status/history` returns each service's uptime per day for the last 90 days: the worker checks every service once a minute (the API through its public address) and counts the result into that day's row in `status_days`. The console's public `/status` page draws both
+- Health: `GET /health` answers `{"status":"ok"}` while the process is serving and checks nothing else, so a probe never fails because a dependency does. `GET /status` reports each service (API and database); it always answers 200 and the result is in the body, reused for five seconds. `GET /status/history` returns each service's uptime per day for the last 90 days: the worker checks every service once a minute (the API through its public address) and counts the result into that day's row in `status_days`. The console's public `/status` page draws both
 - Postgres: 127.0.0.1:5433 (user `gateway`, password `POSTGRES_PASSWORD`)
-- Redis: 127.0.0.1:6379 (password `REDIS_PASSWORD`)
 
-Postgres and Redis listen on 127.0.0.1 only. The API container runs as an unprivileged user (uid 10001), mounts the working tree and reloads on change. It applies migrations on start, unless `RUN_MIGRATIONS=false`.
+Postgres listens on 127.0.0.1 only. The API container runs as an unprivileged user (uid 10001), mounts the working tree and reloads on change. It applies migrations on start, unless `RUN_MIGRATIONS=false`.
 
 ## Auth and API
 
@@ -277,7 +275,6 @@ Settings come from the environment (or `.env`); see `.env.example`. App settings
 | Variable | Default | Effect |
 |---|---|---|
 | `DATABASE_URL` | `postgresql+asyncpg://gateway:gateway@localhost:5432/gateway` | Database. Compose sets it from `POSTGRES_PASSWORD`. |
-| `REDIS_URL` | `redis://localhost:6379/0` | Rate limits and MCP sessions. Compose sets it from `REDIS_PASSWORD`. |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `10` | Connections each process keeps, and how many more it may open under load. Instances × the sum must stay under the database's connection limit. |
 | `DB_POOL_TIMEOUT` | `10` | Seconds a request waits for a free connection before it fails |
 | `DB_POOL_RECYCLE` | `1800` | Seconds before a pooled connection is replaced |
@@ -327,7 +324,7 @@ The container also reads:
 
 ## Security
 
-This section says what the code does. [`infra/gcp/README.md`](infra/gcp/README.md) covers the deployment side: identities, Redis TLS, Cloud SQL and ingress.
+This section says what the code does. [`infra/gcp/README.md`](infra/gcp/README.md) covers the deployment side: identities, Cloud SQL and ingress.
 
 ### Accounts and sessions
 
@@ -351,10 +348,10 @@ Changes to the rules are recorded too: creating, editing, activating, pausing or
 - **Outbound.** MCP endpoints and every URL their OAuth metadata names must be HTTPS on port 443, without credentials, not an IP literal or a metadata host, and resolve only to public addresses. MCP endpoints must also be on the allowlist. Webhook destinations are HTTPS on the standard port.
 - **Inbound.** On Cloud Run every request except `/health` must carry `ORIGIN_AUTH_SECRET`, so only the edge proxy can reach the service. `/health` says only that the process is up. (`/healthz` is the same route under its older name; Cloud Run reserves that path and never passes it on.)
 - **Client addresses.** uvicorn does not trust `X-Forwarded-*` from any peer but 127.0.0.1. Rate limits use `CF-Connecting-IP` only when origin auth proves the request came through Cloudflare, otherwise the rightmost `X-Forwarded-For` entry.
-- **Rate limits** are counted in Redis and fail closed: if Redis cannot be reached, limited routes refuse the request.
+- **Rate limits** are counted in Postgres (`shared_keys`, which also holds MCP sessions, sign-in marks and refresh locks; instances pass session notices over `LISTEN`/`NOTIFY`) and fail closed: if the database cannot be reached, limited routes refuse the request.
 - **Request size.** A request body over 4 MiB is refused, and over 64 KiB on the sign-in and OAuth routes, before any handler reads it.
 - **Headers.** Every response carries a restrictive Content-Security-Policy (`default-src 'none'` for the API, a per-request nonce for the OAuth pages), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer` and a Permissions-Policy; HTTPS responses add HSTS. Unhandled errors return a generic 500.
-- **Local.** Compose binds Postgres and Redis to 127.0.0.1 and requires passwords for both.
+- **Local.** Compose binds Postgres to 127.0.0.1 and requires a password.
 
 ## Tests
 
@@ -367,7 +364,7 @@ pip install --require-hashes -r requirements-dev.txt
 pytest
 ```
 
-Tests run against in-memory SQLite with `IN_PROCESS_RUNTIME=true` and a fixed local vault key, so they need no Postgres, Redis, KMS or network. Pytest loads a local catalog fixture (`tests/catalog.py`) so the execution-loop tests do not depend on production seed data. DNS for MCP endpoints is stubbed to a public address.
+Tests run against in-memory SQLite with `IN_PROCESS_RUNTIME=true` and a fixed local vault key, so they need no Postgres, KMS or network. The race and `NOTIFY` tests in `tests/test_shared_store.py` run only when `SHARED_STORE_POSTGRES_URL` names a scratch Postgres database. Pytest loads a local catalog fixture (`tests/catalog.py`) so the execution-loop tests do not depend on production seed data. DNS for MCP endpoints is stubbed to a public address.
 
 The [Test workflow](.github/workflows/test.yml) runs on every push to `main` and every pull request: gitleaks over the tree and the full history (the binary checked against a pinned SHA-256), then the hashed install, `ruff check`, `pip-audit` on the production lock, and `pytest`. A second job applies every migration to PostgreSQL 16, then reverses and reapplies the newest one. A third builds the production image and imports the application inside it, without pushing anything. How migrations are written is in [`docs/migrations.md`](docs/migrations.md).
 
@@ -390,7 +387,7 @@ Everything installs with `--require-hashes`, so any package, direct or transitiv
 
 Cloud Run + Cloud SQL + Memorystore, with Cloud KMS for the vault. The [deploy workflow](.github/workflows/deploy-cloud-run.yml) runs on every push to `main`: it runs the Test workflow, then deploys through the `production` environment, one deploy at a time.
 
-See [`infra/gcp/README.md`](infra/gcp/README.md) for setup, every deploy variable, and the hardening runbooks (runtime service account, migration job, Redis TLS, ingress).
+See [`infra/gcp/README.md`](infra/gcp/README.md) for setup, every deploy variable, and the hardening runbooks (runtime service account, migration job, ingress).
 
 ## Known limitations
 
@@ -401,7 +398,7 @@ These are known as of [0.1.0](CHANGELOG.md) and not yet fixed.
 - Reset and email codes are 6 digits. Guesses are capped per code and per address, but anyone who knows an account's email can request a new reset code, and the new code replaces the one the owner is holding. Fixing that needs a different reset flow.
 - A passkey that cannot do user verification cannot be used for step-up.
 - Reuse of an OAuth authorization code is detected for about a day, because used codes are forgotten after that.
-- The addresses an account has signed in from, which relax some limits, are kept in Redis and are forgotten if Redis is flushed.
+- The addresses an account has signed in from, which relax some limits, are kept in `shared_keys` for 30 days and are forgotten if that table is emptied.
 
 ### Gateway
 

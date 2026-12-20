@@ -21,7 +21,8 @@ def test_empty_merge_denies_when_the_flag_is_on():
     finally:
         settings.policy_default_deny = previous
     assert result.decision == PolicyDecision.DENY
-    assert result.reason == "沒有適用的 policy"
+    assert result.reason_code == "no_policy_rule"
+    assert result.reason == "No policy rule"
 
 
 def test_allow_rule_still_wins():

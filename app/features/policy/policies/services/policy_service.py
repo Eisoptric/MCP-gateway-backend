@@ -860,6 +860,13 @@ class PolicyService:
     ) -> dict:
         from app.features.policy.policies.services.policy_engine import EvaluationResult, PolicyDecision, evaluate_graph_rules, evaluate_rules
 
+        scoped_agents = {agent.id for agent in (policy.agents or [])}
+        if agent_id and scoped_agents and agent_id not in scoped_agents:
+            return {
+                "decision": PolicyDecision.DENY.value,
+                "reason": "Policy does not apply to this agent",
+                "ruleId": None,
+            }
         tool_rules = [rule for rule in policy.rules if rule.tool == tool]
         definition = policy.definition if isinstance(policy.definition, dict) else None
         if definition and definition.get("nodes"):

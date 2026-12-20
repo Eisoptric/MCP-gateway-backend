@@ -17,9 +17,6 @@ env:
   CLOUD_SQL_TIER: ${{ vars.CLOUD_SQL_TIER || 'db-g1-small' }}
   CLOUD_SQL_AVAILABILITY_TYPE: ${{ vars.CLOUD_SQL_AVAILABILITY_TYPE || 'zonal' }}
   CLOUD_SQL_BACKUP_START_TIME: ${{ vars.CLOUD_SQL_BACKUP_START_TIME || '18:00' }}
-  REDIS_INSTANCE: ${{ vars.REDIS_INSTANCE || 'gateway-redis' }}
-  REDIS_TIER: ${{ vars.REDIS_TIER || 'BASIC' }}
-  REDIS_SIZE_GB: ${{ vars.REDIS_SIZE_GB || '1' }}
   VPC_NETWORK: ${{ vars.VPC_NETWORK || 'default' }}
 
 jobs:

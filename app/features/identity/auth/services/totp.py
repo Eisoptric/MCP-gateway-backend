@@ -13,12 +13,14 @@ from datetime import timedelta, timezone
 from urllib.parse import quote
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.features.identity.auth.services.attempts import reserve_attempt
+from app.core.config import get_settings
 from app.core.ids import new_id, utcnow
-from app.core.rate_limit import _redis_client, _use_redis
+from app.core.shared_store import shared_store, use_shared_store
+from app.db.database import error_side_effect, standalone_counter
+from app.features.identity.auth.services.attempts import reserve_attempt
 from app.features.credentials.vault.services.credential_service import open_secret, seal
 from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
 from app.features.identity.auth.models.mfa import TotpBackupCode
@@ -31,7 +33,9 @@ _WINDOW_SECONDS = 90
 MAX_ATTEMPTS = 5
 LOCKOUT = timedelta(minutes=15)
 
+_MAX_USED_STEPS = 4096
 _used_steps: dict[str, int] = {}
+
 
 
 def reset() -> None:
@@ -70,17 +74,18 @@ async def _claim_step(secret_b32: str, step: int) -> bool:
     last = _used_steps.get(fp, 0)
     if step <= last:
         return False
-    if _use_redis():
+    if use_shared_store():
+        # One statement moves the last used step forward only when this step is past it, so a
+        # code is accepted once across every instance.
         try:
-            client = _redis_client()
-            prev = await client.get(f"gateway:totp:last:{fp}")
-            if prev is not None and step <= int(prev):
+            if not await shared_store().advance(f"gateway:totp:last:{fp}", step, _WINDOW_SECONDS):
                 return False
-            if not await client.set(f"gateway:totp:used:{fp}:{step}", "1", nx=True, ex=_WINDOW_SECONDS):
-                return False
-            await client.set(f"gateway:totp:last:{fp}", str(step), ex=_WINDOW_SECONDS)
         except Exception:
             return False
+    elif not get_settings().in_process_runtime:
+        return False
+    if len(_used_steps) >= _MAX_USED_STEPS and fp not in _used_steps:
+        _used_steps.pop(next(iter(_used_steps)))
     _used_steps[fp] = step
     return True
 
@@ -152,9 +157,11 @@ async def confirm_setup(
         raise HTTPException(status.HTTP_409_CONFLICT, "MFA is already enabled")
     if not user.totp_secret:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Start MFA setup first")
+    user_id = user.id
     if (user.totp_attempts or 0) >= MAX_ATTEMPTS:
+        async with error_side_effect(session) as target:
+            await target.execute(update(User).where(User.id == user_id).values(totp_secret=""))
         user.totp_secret = ""
-        await session.flush()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many failed attempts")
     try:
         secret_b32 = await asyncio.to_thread(open_secret, user.totp_secret, user.organization_id, user.id)
@@ -162,17 +169,18 @@ async def confirm_setup(
         raise HTTPException(status.HTTP_409_CONFLICT, "MFA setup needs to be started again") from exc
     used = await reserve_attempt(session, user, "totp_attempts", MAX_ATTEMPTS)
     if used is None:
+        async with error_side_effect(session) as target:
+            await target.execute(update(User).where(User.id == user_id).values(totp_secret=""))
         user.totp_secret = ""
-        await session.flush()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many failed attempts")
     last_step = int(user.totp_last_step or 0)
     step = _matched_step(secret_b32, code, now) if secret_b32 else None
     if step is None or step <= last_step or not await _claim_step(secret_b32, step):
         if used >= MAX_ATTEMPTS:
+            async with error_side_effect(session) as target:
+                await target.execute(update(User).where(User.id == user_id).values(totp_secret=""))
             user.totp_secret = ""
-            await session.flush()
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many failed attempts")
-        await session.flush()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "That code did not match")
     user.totp_last_step = step
     user.totp_attempts = 0
@@ -189,17 +197,20 @@ async def verify_user_totp(
 ) -> None:
     if not user.totp_enabled or not user.totp_secret:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "MFA is not enabled")
-    if _locked(user):
+    if await _check_locked(session, user):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many failed attempts")
     try:
         secret_b32 = await asyncio.to_thread(open_secret, user.totp_secret, user.organization_id, user.id)
     except SecretNeedsReconnect as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, "MFA needs to be set up again") from exc
+    user_id = user.id
     used = await reserve_attempt(session, user, "totp_attempts", MAX_ATTEMPTS)
     if used is None:
         if user.totp_locked_until is None:
-            user.totp_locked_until = utcnow() + LOCKOUT
-            await session.flush()
+            until = utcnow() + LOCKOUT
+            async with error_side_effect(session) as target:
+                await target.execute(update(User).where(User.id == user_id).values(totp_locked_until=until))
+            user.totp_locked_until = until
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many failed attempts")
     last_step = int(user.totp_last_step or 0)
     step = _matched_step(secret_b32, code, now) if secret_b32 else None
@@ -228,14 +239,15 @@ async def verify_user_totp(
             return
     # The attempt was counted before the code was checked (reserve_attempt).
     if used >= MAX_ATTEMPTS:
-        user.totp_locked_until = utcnow() + LOCKOUT
-    await session.flush()
-    if used >= MAX_ATTEMPTS:
+        until = utcnow() + LOCKOUT
+        async with error_side_effect(session) as target:
+            await target.execute(update(User).where(User.id == user_id).values(totp_locked_until=until))
+        user.totp_locked_until = until
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many failed attempts")
     raise HTTPException(status.HTTP_400_BAD_REQUEST, "That code did not match")
 
 
-def _locked(user: User) -> bool:
+async def _check_locked(session: AsyncSession, user: User) -> bool:
     """A lockout lasts LOCKOUT, then the counter starts again. It never locks an account for good."""
     if int(user.totp_attempts or 0) < MAX_ATTEMPTS:
         return False
@@ -244,6 +256,11 @@ def _locked(user: User) -> bool:
         until = until.replace(tzinfo=timezone.utc)
     if until is not None and until > utcnow():
         return True
+    user_id = user.id
+    async with standalone_counter(session) as target:
+        await target.execute(
+            update(User).where(User.id == user_id).values(totp_attempts=0, totp_locked_until=None)
+        )
     user.totp_attempts = 0
     user.totp_locked_until = None
     return False

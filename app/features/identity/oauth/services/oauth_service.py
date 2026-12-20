@@ -4,14 +4,14 @@ import base64
 import hashlib
 import hmac
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.ids import new_id, utcnow
+from app.core.ids import as_utc, new_id, utcnow
 from app.models import User
 from app.features.identity.oauth.models.oauth import OAuthAccess, OAuthClient, OAuthGrant
 from app.features.identity.auth.services.auth_service import hash_token
@@ -24,11 +24,7 @@ REFRESH_FAMILY_TTL = timedelta(days=90)
 CODE_TTL = timedelta(minutes=5)
 SCOPE = "eisoptric.mcp"
 
-
-def _aware(value):
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value
+_aware = as_utc
 
 
 def pkce_s256(verifier: str) -> str:
@@ -209,26 +205,30 @@ class OAuthService:
         )
 
     async def _revoke_grant_tokens(self, session: AsyncSession, grant_id: str) -> None:
-        await session.execute(
-            update(OAuthAccess)
-            .where(OAuthAccess.grant_id == grant_id, OAuthAccess.revoked_at.is_(None))
-            .values(revoked_at=utcnow())
-            .execution_options(synchronize_session=False)
-        )
-        await session.flush()
+        from app.db.database import error_side_effect
+
+        async with error_side_effect(session) as target:
+            await target.execute(
+                update(OAuthAccess)
+                .where(OAuthAccess.grant_id == grant_id, OAuthAccess.revoked_at.is_(None))
+                .values(revoked_at=utcnow())
+                .execution_options(synchronize_session=False)
+            )
 
     async def _revoke_client_tokens(self, session: AsyncSession, *, user_id: str, client_id: str) -> None:
-        await session.execute(
-            update(OAuthAccess)
-            .where(
-                OAuthAccess.user_id == user_id,
-                OAuthAccess.client_id == client_id,
-                OAuthAccess.revoked_at.is_(None),
+        from app.db.database import error_side_effect
+
+        async with error_side_effect(session) as target:
+            await target.execute(
+                update(OAuthAccess)
+                .where(
+                    OAuthAccess.user_id == user_id,
+                    OAuthAccess.client_id == client_id,
+                    OAuthAccess.revoked_at.is_(None),
+                )
+                .values(revoked_at=utcnow())
+                .execution_options(synchronize_session=False)
             )
-            .values(revoked_at=utcnow())
-            .execution_options(synchronize_session=False)
-        )
-        await session.flush()
 
     async def revoke_user_tokens(self, session: AsyncSession, user_id: str) -> None:
         now = utcnow()

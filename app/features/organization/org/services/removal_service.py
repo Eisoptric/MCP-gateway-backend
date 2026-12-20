@@ -19,7 +19,6 @@ from app.models import (
     User,
 )
 from app.shared.models.associations import (
-    agent_mcp_servers,
     agent_policies,
     employee_agents,
     employee_mcp_servers,
@@ -51,13 +50,12 @@ class RemovalService:
             await session.execute(delete(Action).where(Action.run_id.in_(run_ids)))
             await session.execute(delete(Run).where(Run.id.in_(run_ids)))
         await session.execute(delete(employee_agents).where(employee_agents.c.agent_id == agent.id))
-        await session.execute(delete(agent_mcp_servers).where(agent_mcp_servers.c.agent_id == agent.id))
         await self._pause_policies_left_unscoped(session, user, agent)
         await bump_policy_revision(session, agent.organization_id)
         await session.execute(delete(agent_policies).where(agent_policies.c.agent_id == agent.id))
         await self._drop_json_id(session, agent.organization_id, "agent", agent.id)
         self._unlink_loaded(session, agent, ("agents",))
-        session.expire(agent, ["runs", "employees", "mcp_servers", "policies"])
+        session.expire(agent, ["runs", "employees", "policies"])
         for obj in list(session.identity_map.values()):
             if isinstance(obj, Employee) and "agents" in obj.__dict__:
                 session.expire(obj, ["agents"])
@@ -117,10 +115,28 @@ class RemovalService:
         await session.execute(
             delete(employee_mcp_servers).where(employee_mcp_servers.c.mcp_server_id == server.id)
         )
-        await session.execute(
-            delete(agent_mcp_servers).where(agent_mcp_servers.c.mcp_server_id == server.id)
-        )
         tool_ids = select(Tool.id).where(Tool.mcp_server_id == server.id)
+        affected_sets = list(
+            (
+                await session.scalars(
+                    select(ToolSetItem.tool_set_id).where(ToolSetItem.tool_id.in_(tool_ids)).distinct()
+                )
+            ).all()
+        )
+        affected_agents = (
+            list(
+                (
+                    await session.scalars(
+                        select(Agent.id).where(
+                            Agent.organization_id == server.organization_id,
+                            Agent.tool_set_id.in_(affected_sets),
+                        )
+                    )
+                ).all()
+            )
+            if affected_sets
+            else []
+        )
         await session.execute(delete(ToolSetItem).where(ToolSetItem.tool_id.in_(tool_ids)))
         await session.execute(delete(Tool).where(Tool.mcp_server_id == server.id))
         for obj in list(session.identity_map.values()):
@@ -128,17 +144,18 @@ class RemovalService:
                 session.expunge(obj)
         await self._drop_json_id(session, server.organization_id, "mcp", server.id)
         self._unlink_loaded(session, server, ("mcp_servers",))
-        session.expire(server, ["tools", "employees", "agents"])
+        session.expire(server, ["tools", "employees"])
         for obj in list(session.identity_map.values()):
             if isinstance(obj, Employee) and "mcp_servers" in obj.__dict__:
                 session.expire(obj, ["mcp_servers"])
-            if isinstance(obj, Agent) and "mcp_servers" in obj.__dict__:
-                session.expire(obj, ["mcp_servers"])
         from app.features.credentials.vault.services.secret_vault import delete_secret
+        from app.features.mcp.gateway.services.mcp_sessions import mcp_sessions
 
         await delete_secret(session, server.credential_id, server.organization_id)
         await session.delete(server)
         await session.flush()
+        if affected_agents:
+            await mcp_sessions.notify(affected_agents)
 
     async def _drop_json_id(
         self, session: AsyncSession, organization_id: str, kind: str, item_id: str

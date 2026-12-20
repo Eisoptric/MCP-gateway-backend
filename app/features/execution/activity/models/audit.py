@@ -42,7 +42,6 @@ class AuditLog(Base):
     payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     # A copy of payload["source"], so the list can filter and page on an index. The payload key stays.
     source: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    content_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
     )

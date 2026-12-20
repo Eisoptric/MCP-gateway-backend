@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import re
-from typing import Any, Callable
+from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import delete, select
@@ -16,34 +15,39 @@ from app.features.execution.activity.models.payload_keys import (
     MemberPayloadKey,
     OrgKeyBackup,
     OrgPayloadKey,
-    PayloadRotation,
+)
+from app.features.execution.activity.services.payload_rewrap import (
+    EVENT_ROTATION_ACTIVATED,
+    EVENT_ROTATION_REWRAPPED,
+    EVENT_ROTATION_STARTED,
+    EVENT_WRAPS_GRANTED,
+    SCAN_DEFAULT_LIMIT as SCAN_DEFAULT_LIMIT,
+    SCAN_MAX_LIMIT as SCAN_MAX_LIMIT,
+    activate_rotation as activate_rotation,
+    assist_requests as assist_requests,
+    grant_recipient_wraps as grant_recipient_wraps,
+    pending_wraps as pending_wraps,
+    rewrap_batch as rewrap_batch,
+    start_rotation as start_rotation,
+    wraps_missing_for as wraps_missing_for,
 )
 from app.features.execution.activity.services.zero_access import (
     CLIENT_BACKUP_KDF,
     CLIENT_BACKUP_VERSION,
-    FORMAT_VERSION,
     MEMBER_KEY_APPROVED,
     MEMBER_KEY_PENDING,
     MEMBER_KEY_REJECTED,
-    PASSWORD_ITERATIONS,
-    PASSWORD_KDF,
     RECOVERY_FORMAT_VERSION,
     RECOVERY_ITERATIONS,
     RECOVERY_KDF,
     RECOVERY_KDF_V2,
     RECOVERY_MAX_ITERATIONS,
     WRAP_ALG,
-    has_key_check,
+    active_org_key,
     load_public_key,
-    verify_dek_proof,
 )
 from app.features.organization.org.services.access import allows
-from app.models import Action, AuditLog, Employee, Run, User
-
-# The console uploads v2 (PBKDF2) recovery backups and CLIENT-SECRET member backups. Older uploads
-# are refused; backups already stored in the old formats can still be downloaded and opened.
-ACCEPT_LEGACY_RECOVERY_KDF = False
-ACCEPT_LEGACY_PASSWORD_BACKUP = False
+from app.models import AuditLog, Employee, User
 
 KEY_AUDIT_SOURCE = "payload_keys"
 EVENT_ORG_KEY_CREATED = "payload_org_key_created"
@@ -51,11 +55,7 @@ EVENT_MEMBER_KEY_REGISTERED = "payload_member_key_registered"
 EVENT_MEMBER_KEY_APPROVED = "payload_member_key_approved"
 EVENT_MEMBER_KEY_REJECTED = "payload_member_key_rejected"
 EVENT_MEMBER_REVOKED = "payload_member_revoked"
-EVENT_WRAPS_GRANTED = "payload_wraps_granted"
 EVENT_ENVELOPE_GRANTED = "payload_envelope_granted"
-EVENT_ROTATION_REWRAPPED = "payload_rotation_rewrapped"
-EVENT_ROTATION_STARTED = "payload_rotation_started"
-EVENT_ROTATION_ACTIVATED = "payload_rotation_activated"
 EVENT_OWNER_TRANSFERRED = "payload_owner_transferred"
 EVENT_MEMBER_BACKUP_REPLACED = "payload_member_backup_replaced"
 KEY_AUDIT_EVENTS = (
@@ -73,12 +73,6 @@ KEY_AUDIT_EVENTS = (
     EVENT_MEMBER_BACKUP_REPLACED,
 )
 
-SCAN_DEFAULT_LIMIT = 200
-SCAN_MAX_LIMIT = 500
-_SCAN_CHUNK = 200
-_SCAN_BUDGET = 5000
-_SCAN_PHASES = ("audit", "action")
-_AUDIT_RECORD_IDS = 100
 _CLIENT_SCHEME = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 _CLIENT_BLOB_MAX = 16384
 
@@ -162,12 +156,7 @@ async def _audit(
     )
 
 
-async def active_key(session: AsyncSession, organization_id: str) -> OrgPayloadKey | None:
-    return await session.scalar(
-        select(OrgPayloadKey)
-        .where(OrgPayloadKey.organization_id == organization_id, OrgPayloadKey.status == "active")
-        .order_by(OrgPayloadKey.version.desc())
-    )
+active_key = active_org_key
 
 
 async def create_org_key(
@@ -214,12 +203,9 @@ def _backup(organization_id: str, version: int, backup: dict) -> OrgKeyBackup:
     format_version = int(backup.get("v") or 0)
     kdf = backup.get("kdf")
     iterations = int(backup.get("iterations") or 0)
-    if format_version == RECOVERY_FORMAT_VERSION and kdf == RECOVERY_KDF_V2:
-        if not RECOVERY_ITERATIONS <= iterations <= RECOVERY_MAX_ITERATIONS:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported recovery backup")
-    elif format_version == FORMAT_VERSION and kdf == RECOVERY_KDF and ACCEPT_LEGACY_RECOVERY_KDF:
-        iterations = 0
-    else:
+    if format_version != RECOVERY_FORMAT_VERSION or kdf != RECOVERY_KDF_V2:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported recovery backup")
+    if not RECOVERY_ITERATIONS <= iterations <= RECOVERY_MAX_ITERATIONS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported recovery backup")
     for field in ("salt", "nonce", "ciphertext"):
         if not isinstance(backup.get(field), str) or not backup[field]:
@@ -358,28 +344,7 @@ def _member_backup(organization_id: str, user_id: str, member_key_id: str, backu
             ciphertext=blob,
             created_at=utcnow(),
         )
-    if not ACCEPT_LEGACY_PASSWORD_BACKUP:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported password backup")
-    if backup.get("kdf") != PASSWORD_KDF or version != FORMAT_VERSION:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported password backup")
-    if int(backup.get("iterations") or 0) != PASSWORD_ITERATIONS:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported password backup")
-    for field in ("salt", "nonce", "ciphertext"):
-        if not isinstance(backup.get(field), str) or not backup[field]:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Password backup is incomplete")
-    return MemberKeyBackup(
-        id=new_id("mkb"),
-        organization_id=organization_id,
-        user_id=user_id,
-        member_key_id=member_key_id,
-        format_version=FORMAT_VERSION,
-        kdf=PASSWORD_KDF,
-        iterations=PASSWORD_ITERATIONS,
-        salt=backup["salt"],
-        nonce=backup["nonce"],
-        ciphertext=backup["ciphertext"],
-        created_at=utcnow(),
-    )
+    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported password backup")
 
 
 def member_backup_view(key: MemberPayloadKey, backup: MemberKeyBackup) -> dict:
@@ -550,294 +515,6 @@ async def decide_member_key(
     return row
 
 
-def _same_wrap(envelope: dict, member_key_id: str, wrapped: str) -> bool | None:
-    """None when the key has no wrap, otherwise whether the existing wrap equals `wrapped`."""
-    for item in envelope.get("recipient_wraps") or []:
-        if isinstance(item, dict) and item.get("member_key_id") == member_key_id:
-            return hmac.compare_digest(str(item.get("wrapped_dek") or ""), wrapped)
-    return None
-
-
-def _append_wrap(envelope: dict, member_key_id: str, user_id: str, wrapped: str) -> dict:
-    """Add a wrap for a key that has none. An existing wrap is never removed or replaced."""
-    if _same_wrap(envelope, member_key_id, wrapped) is not None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This member key already has a wrap for the record")
-    wraps = [item for item in envelope.get("recipient_wraps") or [] if isinstance(item, dict)]
-    wraps.append({"user_id": user_id, "member_key_id": member_key_id, "wrapped_dek": wrapped})
-    return {**envelope, "recipient_wraps": wraps}
-
-
-def _holds_wrap(envelope: dict, user_id: str) -> bool:
-    return any(
-        isinstance(item, dict) and item.get("user_id") == user_id
-        for item in envelope.get("recipient_wraps") or []
-    )
-
-
-def _check_wrapped(wrapped: str) -> None:
-    try:
-        raw = bytes.fromhex(wrapped)
-    except ValueError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "wrapped_dek is not hex") from exc
-    # version byte + ML-KEM ciphertext + nonce + 32-byte DEK + GCM tag
-    if len(raw) != 1 + 1568 + 12 + 32 + 16:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "wrapped_dek has the wrong size")
-
-
-def _check_possession(envelope: dict, item: dict) -> None:
-    """New envelopes need a DEK proof. Legacy ones (no key_check) fall back to the old digest match."""
-    if has_key_check(envelope):
-        if not verify_dek_proof(envelope, str(item.get("dek_proof") or "")):
-            raise HTTPException(status.HTTP_409_CONFLICT, "DEK proof does not match")
-        return
-    digest = str(item.get("content_sha256") or "")
-    legacy = envelope.get("content_sha256")
-    if not isinstance(legacy, str) or not legacy or not hmac.compare_digest(legacy, digest):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Payload hash does not match")
-
-
-async def _encrypted_record(session: AsyncSession, organization_id: str, kind: str, record_id: str):
-    if kind == "audit":
-        row = await session.get(AuditLog, record_id)
-        envelope = _envelope(row.payload) if row is not None else None
-        if row is None or row.organization_id != organization_id or envelope is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Encrypted record not found")
-        return row, envelope
-    if kind == "action":
-        row = await session.get(Action, record_id)
-        envelope = _envelope(row.arguments) if row is not None else None
-        if row is None or envelope is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Encrypted record not found")
-        run = await session.get(Run, row.run_id)
-        if run is None or run.organization_id != organization_id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Encrypted record not found")
-        return row, envelope
-    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown record type")
-
-
-def _store_envelope(row: Any, kind: str, envelope: dict, extra: dict | None = None) -> None:
-    if kind == "audit":
-        row.payload = {**row.payload, "envelope": envelope, **(extra or {})}
-    else:
-        row.arguments = {**row.arguments, "envelope": envelope}
-
-
-async def grant_recipient_wraps(
-    session: AsyncSession,
-    *,
-    organization_id: str,
-    actor_user_id: str,
-    member_key_id: str,
-    records: list[dict],
-) -> int:
-    actor = await _member(session, actor_user_id, organization_id)
-    target = await session.get(MemberPayloadKey, member_key_id)
-    if target is None or target.organization_id != organization_id or target.status != "active":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Member key not found")
-    if target.approval != MEMBER_KEY_APPROVED:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Member key is waiting for admin approval")
-    changed = 0
-    granted: list[str] = []
-    for item in records:
-        record_id = str(item.get("id") or "")
-        kind = str(item.get("type") or "")
-        wrapped = str(item.get("wrapped_dek") or "")
-        row, envelope = await _encrypted_record(session, organization_id, kind, record_id)
-        if not has_key_check(envelope) and not (_is_key_admin(actor) or _holds_wrap(envelope, actor_user_id)):
-            # A legacy record's proof is its content hash, which every member can read. Without
-            # this, any member could plant an unusable wrap that the real holder can never replace.
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a current recipient or an admin can share this record")
-        _check_possession(envelope, item)
-        _check_wrapped(wrapped)
-        existing = _same_wrap(envelope, target.id, wrapped)
-        if existing is True:
-            continue
-        _store_envelope(row, kind, _append_wrap(envelope, target.id, target.user_id, wrapped))
-        granted.append(f"{kind}:{record_id}")
-        changed += 1
-    await session.flush()
-    if changed:
-        await _audit(
-            session,
-            event=EVENT_WRAPS_GRANTED,
-            actor_id=actor_user_id,
-            organization_id=organization_id,
-            payload={
-                "member_key_id": target.id,
-                "user_id": target.user_id,
-                "count": changed,
-                "records": granted[:_AUDIT_RECORD_IDS],
-            },
-        )
-    remaining = await wraps_missing_for(
-        session,
-        organization_id=organization_id,
-        actor_user_id=actor_user_id,
-        member_key_id=member_key_id,
-        limit=1,
-    )
-    if not remaining["records"] and remaining["next_cursor"] is None:
-        target.assist_requested = False
-        await session.flush()
-    return changed
-
-
-def _parse_cursor(cursor: str | None) -> tuple[str, str]:
-    if not cursor:
-        return _SCAN_PHASES[0], ""
-    phase, _, after = cursor.partition(":")
-    if phase not in _SCAN_PHASES:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor")
-    return phase, after
-
-
-def _bounded(limit: int | None) -> int:
-    if limit is None:
-        return SCAN_DEFAULT_LIMIT
-    return max(1, min(int(limit), SCAN_MAX_LIMIT))
-
-
-async def _scan_chunk(session: AsyncSession, organization_id: str, kind: str, after: str, size: int, version: int | None):
-    if kind == "audit":
-        stmt = select(AuditLog).where(
-            AuditLog.organization_id == organization_id,
-            AuditLog.payload[("envelope", "ciphertext")].as_string().is_not(None),
-        )
-        if version is not None:
-            stmt = stmt.where(AuditLog.payload[("envelope", "org_key_version")].as_integer() == version)
-        if after:
-            stmt = stmt.where(AuditLog.id > after)
-        return list(await session.scalars(stmt.order_by(AuditLog.id).limit(size)))
-    stmt = (
-        select(Action)
-        .join(Run, Action.run_id == Run.id)
-        .where(
-            Run.organization_id == organization_id,
-            Action.arguments[("envelope", "ciphertext")].as_string().is_not(None),
-        )
-    )
-    if version is not None:
-        stmt = stmt.where(Action.arguments[("envelope", "org_key_version")].as_integer() == version)
-    if after:
-        stmt = stmt.where(Action.id > after)
-    return list(await session.scalars(stmt.order_by(Action.id).limit(size)))
-
-
-async def _scan(
-    session: AsyncSession,
-    organization_id: str,
-    *,
-    cursor: str | None,
-    limit: int,
-    version: int | None = None,
-    keep: Callable[[dict], bool] | None = None,
-) -> tuple[list[tuple[str, Any, dict]], str | None]:
-    """Encrypted records of the organization in (type, id) order, filtered in SQL where possible.
-
-    Work per call is bounded: at most `limit` results and _SCAN_BUDGET rows read. When either
-    bound stops the scan, the returned cursor continues it; None means the scan is finished.
-    """
-    phase, after = _parse_cursor(cursor)
-    found: list[tuple[str, Any, dict]] = []
-    scanned = 0
-    for kind in _SCAN_PHASES[_SCAN_PHASES.index(phase) :]:
-        last = after if kind == phase else ""
-        while True:
-            size = min(_SCAN_CHUNK, _SCAN_BUDGET - scanned)
-            if size <= 0:
-                return found, f"{kind}:{last}"
-            rows = await _scan_chunk(session, organization_id, kind, last, size, version)
-            for row in rows:
-                scanned += 1
-                last = row.id
-                envelope = _envelope(row.payload if kind == "audit" else row.arguments)
-                if envelope is None or (keep is not None and not keep(envelope)):
-                    continue
-                found.append((kind, row, envelope))
-                if len(found) >= limit:
-                    return found, f"{kind}:{last}"
-            if len(rows) < size:
-                break
-    return found, None
-
-
-async def wraps_missing_for(
-    session: AsyncSession,
-    *,
-    organization_id: str,
-    actor_user_id: str,
-    member_key_id: str,
-    cursor: str | None = None,
-    limit: int | None = None,
-) -> dict:
-    await _member(session, actor_user_id, organization_id)
-    target = await session.get(MemberPayloadKey, member_key_id)
-    if target is None or target.organization_id != organization_id or target.status != "active":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Member key not found")
-    if target.approval != MEMBER_KEY_APPROVED:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Member key is waiting for admin approval")
-    actor_key = await own_member_key(session, organization_id=organization_id, user_id=actor_user_id)
-    rows, next_cursor = await _scan(
-        session,
-        organization_id,
-        cursor=cursor,
-        limit=_bounded(limit),
-        keep=lambda envelope: not _has_wrap(envelope, target.id),
-    )
-    items = [_rewrap_source(row.id, kind, envelope, actor_key.id if actor_key else "") for kind, row, envelope in rows]
-    return {"records": items, "next_cursor": next_cursor}
-
-
-async def assist_requests(session: AsyncSession, *, organization_id: str, actor_user_id: str) -> list[dict]:
-    await _member(session, actor_user_id, organization_id)
-    rows = list(
-        await session.scalars(
-            select(MemberPayloadKey).where(
-                MemberPayloadKey.organization_id == organization_id,
-                MemberPayloadKey.status == "active",
-                MemberPayloadKey.approval == MEMBER_KEY_APPROVED,
-                MemberPayloadKey.assist_requested.is_(True),
-                MemberPayloadKey.user_id != actor_user_id,
-            )
-        )
-    )
-    found = []
-    for row in rows:
-        person = await session.get(User, row.user_id)
-        found.append(
-            {
-                "user_id": row.user_id,
-                "name": person.name if person is not None else row.user_id,
-                "member_key_id": row.id,
-                "public_key": row.public_key,
-            }
-        )
-    return found
-
-
-def _has_wrap(envelope: dict, member_key_id: str) -> bool:
-    return any(
-        isinstance(item, dict) and item.get("member_key_id") == member_key_id
-        for item in envelope.get("recipient_wraps") or []
-    )
-
-
-def _rewrap_source(record_id: str, kind: str, envelope: dict, actor_key_id: str) -> dict:
-    own = ""
-    for item in envelope.get("recipient_wraps") or []:
-        if isinstance(item, dict) and item.get("member_key_id") == actor_key_id:
-            own = str(item.get("wrapped_dek") or "")
-    return {
-        "id": record_id,
-        "type": kind,
-        "content_sha256": envelope.get("content_sha256"),
-        "proof_required": has_key_check(envelope),
-        "org_key_version": envelope.get("org_key_version"),
-        "wrapped_dek": envelope.get("wrapped_dek") or "",
-        "own_wrap": own,
-    }
-
-
 async def add_envelope(
     session: AsyncSession,
     *,
@@ -939,194 +616,6 @@ async def revoke_member(session: AsyncSession, *, organization_id: str, actor_us
         payload={"user_id": user_id, "envelopes": len(rows), "member_keys": [item.id for item in member_keys]},
     )
     return {"revoked": len(rows), "historical_key_retained": True}
-
-
-async def start_rotation(session: AsyncSession, *, organization_id: str, actor_user_id: str, public_key: str) -> PayloadRotation:
-    actor = await _member(session, actor_user_id, organization_id)
-    current = await active_key(session, organization_id)
-    if current is None or actor.user_id != current.owner_user_id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the payload owner can rotate the organization key")
-    pending = await session.scalar(
-        select(OrgPayloadKey).where(OrgPayloadKey.organization_id == organization_id, OrgPayloadKey.status == "pending")
-    )
-    if pending is not None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "A rotation is already in progress")
-    version = current.version + 1
-    session.add(
-        OrgPayloadKey(
-            id=new_id("opk"),
-            organization_id=organization_id,
-            version=version,
-            public_key=_encapsulation_key(public_key, "public_key"),
-            algorithm=WRAP_ALG,
-            status="pending",
-            owner_user_id=actor.user_id,
-            created_at=utcnow(),
-        )
-    )
-    job = PayloadRotation(
-        id=new_id("prot"),
-        organization_id=organization_id,
-        from_version=current.version,
-        to_version=version,
-        status="pending",
-        migrated=0,
-        error="",
-        created_at=utcnow(),
-    )
-    session.add(job)
-    await session.flush()
-    await _audit(
-        session,
-        event=EVENT_ROTATION_STARTED,
-        actor_id=actor_user_id,
-        organization_id=organization_id,
-        payload={"rotation_id": job.id, "from_version": job.from_version, "to_version": job.to_version},
-    )
-    return job
-
-
-async def rewrap_batch(
-    session: AsyncSession,
-    *,
-    organization_id: str,
-    version: int,
-    records: list[dict],
-    actor_user_id: str,
-) -> int:
-    job = await session.scalar(
-        select(PayloadRotation).where(
-            PayloadRotation.organization_id == organization_id,
-            PayloadRotation.to_version == version,
-            PayloadRotation.status == "pending",
-        )
-    )
-    if job is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Rotation not found")
-    actor = await _member(session, actor_user_id, organization_id)
-    current = await active_key(session, organization_id)
-    if current is None or actor.user_id != current.owner_user_id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the payload owner can rewrap payloads")
-    changed = 0
-    moved: list[str] = []
-    for item in records:
-        record_id = str(item.get("id") or "")
-        kind = str(item.get("type") or "")
-        wrapped = str(item.get("wrapped_dek") or "")
-        row, envelope = await _encrypted_record(session, organization_id, kind, record_id)
-        _check_possession(envelope, item)
-        if int(envelope.get("org_key_version") or 0) == version and envelope.get("wrapped_dek") == wrapped:
-            continue
-        if int(envelope.get("org_key_version") or 0) != job.from_version:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Record is not wrapped to the key being rotated")
-        _check_wrapped(wrapped)
-        updated = {**envelope, "wrapped_dek": wrapped, "org_key_version": version}
-        _store_envelope(row, kind, updated, {"org_key_version": version})
-        moved.append(f"{kind}:{record_id}")
-        changed += 1
-    job.migrated += changed
-    await session.flush()
-    if changed:
-        await _audit(
-            session,
-            event=EVENT_ROTATION_REWRAPPED,
-            actor_id=actor_user_id,
-            organization_id=organization_id,
-            payload={"org_key_version": version, "count": changed, "records": moved[:_AUDIT_RECORD_IDS]},
-        )
-    return changed
-
-
-def _envelope(value: object) -> dict | None:
-    if isinstance(value, dict) and isinstance(value.get("envelope"), dict):
-        return value["envelope"]
-    return None
-
-
-def _wrap_item(record_id: str, kind: str, envelope: dict, version: int) -> dict | None:
-    if int(envelope.get("org_key_version") or 0) != version:
-        return None
-    return {
-        "id": record_id,
-        "type": kind,
-        "wrapped_dek": envelope.get("wrapped_dek"),
-        "content_sha256": envelope.get("content_sha256"),
-        "proof_required": has_key_check(envelope),
-        "org_key_version": version,
-    }
-
-
-async def pending_wraps(
-    session: AsyncSession,
-    organization_id: str,
-    version: int,
-    *,
-    cursor: str | None = None,
-    limit: int | None = None,
-) -> dict:
-    rows, next_cursor = await _scan(session, organization_id, cursor=cursor, limit=_bounded(limit), version=version)
-    items = []
-    for kind, row, envelope in rows:
-        item = _wrap_item(row.id, kind, envelope, version)
-        if item is not None:
-            items.append(item)
-    return {"records": items, "next_cursor": next_cursor}
-
-
-async def _any_wrapped_to(session: AsyncSession, organization_id: str, version: int) -> bool:
-    cursor: str | None = None
-    while True:
-        found = await pending_wraps(session, organization_id, version, cursor=cursor, limit=1)
-        if found["records"]:
-            return True
-        cursor = found["next_cursor"]
-        if cursor is None:
-            return False
-
-
-async def activate_rotation(session: AsyncSession, *, organization_id: str, actor_user_id: str, backup: dict) -> OrgPayloadKey:
-    actor = await _member(session, actor_user_id, organization_id)
-    job = await session.scalar(
-        select(PayloadRotation).where(PayloadRotation.organization_id == organization_id, PayloadRotation.status == "pending")
-    )
-    if job is None or actor.user_id != (await active_key(session, organization_id)).owner_user_id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the payload owner can finish rotation")
-    pending = await session.scalar(
-        select(OrgPayloadKey).where(
-            OrgPayloadKey.organization_id == organization_id,
-            OrgPayloadKey.version == job.to_version,
-            OrgPayloadKey.status == "pending",
-        )
-    )
-    current = await session.scalar(
-        select(OrgPayloadKey).where(
-            OrgPayloadKey.organization_id == organization_id,
-            OrgPayloadKey.version == job.from_version,
-            OrgPayloadKey.status == "active",
-        )
-    )
-    if pending is None or current is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Rotation is incomplete")
-    if await _any_wrapped_to(session, organization_id, job.from_version):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Historical payloads are still wrapped to the previous key")
-    # Check the backup before switching keys, so a bad one leaves the rotation as it was.
-    backup_row = _backup(organization_id, pending.version, backup)
-    current.status = "retired"
-    current.retired_at = utcnow()
-    pending.status = "active"
-    pending.activated_at = utcnow()
-    session.add(backup_row)
-    job.status = "active"
-    job.finished_at = utcnow()
-    await session.flush()
-    await _audit(
-        session,
-        event=EVENT_ROTATION_ACTIVATED,
-        actor_id=actor_user_id,
-        organization_id=organization_id,
-        payload={"rotation_id": job.id, "from_version": job.from_version, "to_version": job.to_version},
-    )
-    return pending
 
 
 async def transfer_owner(session: AsyncSession, *, organization_id: str, actor_user_id: str, user_id: str) -> OrgPayloadKey:

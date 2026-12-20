@@ -77,9 +77,12 @@ PERMISSIONS_POLICY = (
 
 def api_docs_closed() -> bool:
     """Production Cloud Run always sets K_SERVICE. EXPOSE_API_DOCS=false closes docs anywhere else."""
-    if os.environ.get("K_SERVICE", "").strip():
+    from app.core.config import get_settings
+    from app.shared.runtime import is_cloud_run
+
+    if is_cloud_run():
         return True
-    flag = os.environ.get("EXPOSE_API_DOCS", "true").strip().lower()
+    flag = (os.environ.get("EXPOSE_API_DOCS") or get_settings().expose_api_docs or "true").strip().lower()
     return flag in {"0", "false", "no", "off"}
 
 

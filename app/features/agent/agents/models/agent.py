@@ -8,7 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.ids import utcnow
 from app.db.database import Base
-from app.shared.models.associations import agent_mcp_servers, agent_policies, employee_agents
+from app.shared.models.associations import agent_policies, employee_agents
 
 
 class Agent(Base):
@@ -34,5 +34,4 @@ class Agent(Base):
     organization = relationship("Organization", back_populates="agents")
     runs = relationship("Run", back_populates="agent")
     employees = relationship("Employee", secondary=employee_agents, back_populates="agents")
-    mcp_servers = relationship("McpServer", secondary=agent_mcp_servers, back_populates="agents")
     policies = relationship("Policy", secondary=agent_policies, back_populates="agents")

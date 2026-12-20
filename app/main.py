@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -15,25 +14,25 @@ from app.core.logs import RequestLogMiddleware, configure_logging
 from app.core.origin_auth import OriginAuthMiddleware
 from app.core import status as service_status
 from app.features.identity.auth.controllers.deps import SessionDep
-from app.features.agent.agents.routes import router as agents_router
+from app.features.agent.agents.controllers.agents import router as agents_router
 from app.features.credentials.vault.services.pq_crypto import KeyUnavailable
-from app.features.credentials.vault.routes import router as credentials_router
-from app.features.execution.activity.routes import router as activity_router
+from app.features.credentials.vault.controllers.credentials import router as credentials_router
+from app.features.execution.activity.controllers.activity import router as activity_router
 from app.features.execution.activity.controllers.payload_keys import router as payload_keys_router
 from app.features.execution.approvals.controllers.approval_policies import router as approval_policies_router
-from app.features.execution.approvals.routes import router as approvals_router
-from app.features.identity.auth.routes import router as auth_router
-from app.features.identity.oauth.routes import router as oauth_router
-from app.features.mcp.gateway.routes import router as gateway_mcp_router
-from app.features.mcp.servers.routes import router as mcp_servers_router
+from app.features.execution.approvals.controllers.approvals import router as approvals_router
+from app.features.identity.auth.controllers.auth import router as auth_router
+from app.features.identity.oauth.controllers.oauth import router as oauth_router
+from app.features.mcp.gateway.controllers.gateway_mcp import router as gateway_mcp_router
+from app.features.mcp.servers.controllers.mcp_servers import router as mcp_servers_router
 from app.features.organization.org.controllers.groups import router as groups_router
-from app.features.organization.org.routes import router as org_router
+from app.features.organization.org.controllers.org import router as org_router
 from app.features.webhooks.controllers.webhooks import router as webhooks_router
 from app.features.webhooks.controllers.worker_tick import router as worker_tick_router
-from app.features.platform.admin.routes import router as admin_router
-from app.features.policy.policies.routes import router as policies_router
-from app.features.tooling.tool_sets.routes import router as tool_sets_router
-from app.features.tooling.tools.routes import router as tools_router
+from app.features.platform.admin.controllers.admin import router as admin_router
+from app.features.policy.policies.controllers.policies import router as policies_router
+from app.features.tooling.tool_sets.controllers.tool_sets import router as tool_sets_router
+from app.features.tooling.tools.controllers.tools import router as tools_router
 from app.db.database import SessionLocal, engine
 from app.db.seed import seed_if_empty
 from app.models import *  # noqa: F401,F403
@@ -44,11 +43,13 @@ _logger = logging.getLogger(__name__)
 
 
 def _cors_origins() -> list[str]:
+    from app.shared.runtime import is_cloud_run
+
     raw = (settings.cors_origins or "").strip()
     if not raw:
         # On Cloud Run the setting keeps https origins only. If that leaves nothing, trust
         # nothing: falling back to localhost would trust any page a user runs on their own machine.
-        if os.environ.get("K_SERVICE", "").strip():
+        if is_cloud_run():
             return []
         return ["http://localhost:3000", "http://localhost:3001"]
     if raw == "*":

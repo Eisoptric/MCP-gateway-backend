@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import ExecutionState, RunStatus
-from app.core.ids import new_id
+from app.core.ids import as_utc, new_id
 from app.features.identity.auth.models.notice_delivery import NoticeDelivery
 from app.features.identity.auth.models.user import User
 from app.features.identity.auth.services.mailer import console_origin, is_english, send_notice
@@ -129,6 +129,7 @@ async def _send_task(
         agent = loaded.name if loaded is not None else ""
     if not agent:
         agent = await _agent_name(session, rows[-1] if rows else None)
+    summary = _summary_text(summary)
     title = _task_title(run, rows, summary)
     lines = _task_lines(rows, execution_id, run)
     extra = summary if summary and summary != title else ""
@@ -288,7 +289,7 @@ async def _group_names(session: AsyncSession, approval: Approval | None) -> dict
     return {item.id: item.name for item in groups.all()}
 
 
-def _approval_lines(entry: AuditLog, approval: Approval | None, names: dict[str, str]) -> tuple[str, ...]:
+def _approval_lines(_entry: AuditLog, approval: Approval | None, names: dict[str, str]) -> tuple[str, ...]:
     lines = ["Status · Pending"]
     if approval is not None:
         raw = approval.group_requirements if isinstance(approval.group_requirements, list) else []
@@ -436,5 +437,6 @@ def _summary_text(value: str) -> str:
 
 
 def _stamp(value: datetime) -> str:
-    moment = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    moment = as_utc(value)
+    assert moment is not None
+    return moment.strftime("%Y-%m-%d %H:%M UTC")

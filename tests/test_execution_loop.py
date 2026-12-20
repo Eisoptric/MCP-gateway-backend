@@ -13,7 +13,7 @@ async def test_status_reports_each_service(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok" and body["checked_at"]
-    # No Redis in this test runtime, so it is not listed as if it were being checked.
+    # Limits and sessions live in the database, so Redis is no longer a service of its own.
     assert body["services"] == [
         {"id": "api", "name": "API", "status": "operational"},
         {"id": "database", "name": "Database", "status": "operational"},
@@ -22,26 +22,18 @@ async def test_status_reports_each_service(client):
 
 async def test_a_dependency_outage_shows_in_status_and_never_in_health(client, monkeypatch):
     """A probe that fails with the database gets the API restarted for something a restart cannot fix."""
-    from app.core import rate_limit
     from app.core import status as service_status
 
     async def down():
         return "down"
 
-    class Redis:
-        async def ping(self):
-            return True
-
     monkeypatch.setattr(service_status, "_database", down)
-    monkeypatch.setattr(rate_limit, "_use_redis", lambda: True)
-    monkeypatch.setattr(rate_limit, "_redis_client", lambda: Redis())
     report = await client.get("/status")
     assert report.status_code == 200
     assert report.json()["status"] == "error"
     assert {item["id"]: item["status"] for item in report.json()["services"]} == {
         "api": "operational",
         "database": "down",
-        "redis": "operational",
     }
     for path in ("/health", "/healthz"):
         probe = await client.get(path)

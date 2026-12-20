@@ -4,16 +4,18 @@ import pytest
 
 from app.features.execution.activity.services.zero_access import (
     dek_proof,
-    decrypt_payload,
     encrypt_payload,
+    wrap_secret,
+)
+from tests.zero_access_client import (
+    decrypt_payload,
     generate_mlkem,
+    member_wrap_aad,
     open_password_backup,
     open_recovery_backup,
     password_backup,
     recovery_backup,
     unwrap_secret,
-    wrap_secret,
-    member_wrap_aad,
 )
 from tests.oauth_access import oauth_access
 

@@ -6,7 +6,6 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
-from app.features.execution.approvals.services.expiration import save_window, window_minutes
 from app.features.identity.auth.controllers.deps import SessionDep, TeamRead, TeamWrite
 from app.features.webhooks.models.webhook import WebhookDelivery, WebhookEndpoint
 from app.features.webhooks.services.webhook_service import (
@@ -76,16 +75,6 @@ class DeliveryRead(BaseModel):
     attempts: list[AttemptRead] = []
 
 
-class WindowRead(BaseModel):
-    pending_ttl_minutes: int
-    resubmit_ttl_minutes: int
-
-
-class WindowUpdate(BaseModel):
-    pending_ttl_minutes: int | None = None
-    resubmit_ttl_minutes: int | None = None
-
-
 class DispatchRead(BaseModel):
     processed: int
 
@@ -125,26 +114,6 @@ def _delivery_read(row: WebhookDelivery) -> DeliveryRead:
             )
             for item in list(getattr(row, "attempts", None) or [])
         ],
-    )
-
-
-@router.get("/approval-window", response_model=WindowRead)
-async def get_approval_window(session: SessionDep, member: TeamRead):
-    pending, resubmit = await window_minutes(session, member.organization_id)
-    return WindowRead(pending_ttl_minutes=pending, resubmit_ttl_minutes=resubmit)
-
-
-@router.patch("/approval-window", response_model=WindowRead)
-async def patch_approval_window(body: WindowUpdate, session: SessionDep, member: TeamWrite):
-    row = await save_window(
-        session,
-        member.organization_id,
-        pending_ttl_minutes=body.pending_ttl_minutes,
-        resubmit_ttl_minutes=body.resubmit_ttl_minutes,
-    )
-    return WindowRead(
-        pending_ttl_minutes=row.pending_ttl_minutes,
-        resubmit_ttl_minutes=row.resubmit_ttl_minutes,
     )
 
 

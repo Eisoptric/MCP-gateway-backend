@@ -7,7 +7,6 @@ from app.features.execution.approvals.models.approval import (
     ApprovalRequirement,
 )
 from app.shared.models.associations import (
-    agent_mcp_servers,
     agent_policies,
     employee_agents,
     employee_mcp_servers,
@@ -42,6 +41,7 @@ from app.features.tooling.tool_sets.models.tool_set import ToolSet, ToolSetItem
 from app.features.identity.auth.models.notice_delivery import NoticeDelivery
 from app.features.webhooks.models.webhook import WebhookAttempt, WebhookDelivery, WebhookEndpoint
 from app.features.identity.auth.models.user import User
+from app.shared.models.shared_key import SharedKey
 from app.shared.models.status_day import StatusDay
 
 # Registers the session events that keep organizations.policy_revision current. Imported here so
@@ -68,27 +68,36 @@ __all__ = [
     "LoginChallenge",
     "McpAllowedHost",
     "McpOAuthPending",
-    "NoticeDelivery",
     "McpServer",
+    "MemberKeyBackup",
+    "MemberKeyEnvelope",
+    "MemberPayloadKey",
+    "NoticeDelivery",
     "OAuthAccess",
     "OAuthClient",
     "OAuthGrant",
+    "OrgKeyBackup",
+    "OrgPayloadKey",
     "Organization",
     "Passkey",
     "PasswordReset",
+    "PayloadRotation",
     "Policy",
     "PolicyRule",
     "Run",
     "SecretVault",
+    "SharedKey",
+    "StatusDay",
     "Tool",
     "ToolSet",
     "ToolSetItem",
     "TotpBackupCode",
     "User",
     "WebAuthnChallenge",
-    "agent_mcp_servers",
+    "WebhookAttempt",
+    "WebhookDelivery",
+    "WebhookEndpoint",
     "agent_policies",
     "employee_agents",
     "employee_mcp_servers",
-    "StatusDay",
 ]

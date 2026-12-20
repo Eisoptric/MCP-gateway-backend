@@ -8,7 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.ids import utcnow
 from app.db.database import Base
-from app.shared.models.associations import agent_mcp_servers, employee_mcp_servers
+from app.shared.models.associations import employee_mcp_servers
 
 
 class McpServer(Base):
@@ -39,4 +39,3 @@ class McpServer(Base):
     employees = relationship(
         "Employee", secondary=employee_mcp_servers, back_populates="mcp_servers"
     )
-    agents = relationship("Agent", secondary=agent_mcp_servers, back_populates="mcp_servers")

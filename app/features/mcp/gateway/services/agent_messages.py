@@ -31,8 +31,15 @@ def _error(request_id: Any, rpc_code: int, code: str, message: str, *, policy_id
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": rpc_code, "message": message, "data": data}}
 
 
-def deny_error(request_id: Any, *, reason: str | None, policy_id: str | None) -> dict[str, Any]:
-    code = "no_applicable_policy" if (reason or "") in {"沒有適用的 policy", "No policy rule"} else "policy_denied"
+def deny_error(
+    request_id: Any,
+    *,
+    reason: str | None,
+    policy_id: str | None,
+    reason_code: str = "",
+) -> dict[str, Any]:
+    no_policy = reason_code == "no_policy_rule" or (reason or "") in {"沒有適用的 policy", "No policy rule"}
+    code = "no_applicable_policy" if no_policy else "policy_denied"
     message = NO_APPLICABLE_POLICY if code == "no_applicable_policy" else POLICY_DENIED
     return _error(request_id, -32004, code, message, policy_id=policy_id, approval=None)
 

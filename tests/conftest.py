@@ -18,7 +18,6 @@ from sqlalchemy.pool import StaticPool
 from app.db.database import Base, get_session
 from app.main import app
 from app.models import *  # noqa: F401,F403
-from app.features.mcp.servers.services.mcp_gateway import mcp_gateway
 from tests.catalog import seed_test_catalog
 
 
@@ -85,17 +84,11 @@ async def client():
             try:
                 yield session
                 await session.commit()
-            except Exception as exc:
-                from fastapi import HTTPException
-
-                if isinstance(exc, HTTPException):
-                    await session.commit()
-                    raise
+            except Exception:
                 await session.rollback()
                 raise
 
     app.dependency_overrides[get_session] = override_session
-    mcp_gateway.reset()
     from app.features.mcp.gateway.services.mcp_sessions import mcp_sessions
 
     mcp_sessions.reset()
@@ -110,7 +103,6 @@ async def client():
         yield async_client
 
     app.dependency_overrides.clear()
-    mcp_gateway.reset()
     mcp_sessions.reset()
     await engine.dispose()
 

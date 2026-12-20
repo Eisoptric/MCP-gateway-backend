@@ -13,9 +13,6 @@ required_vars=(
   CLOUD_SQL_TIER
   CLOUD_SQL_AVAILABILITY_TYPE
   CLOUD_SQL_BACKUP_START_TIME
-  REDIS_INSTANCE
-  REDIS_TIER
-  REDIS_SIZE_GB
   VPC_NETWORK
 )
 
@@ -63,7 +60,6 @@ gcloud services enable \
   artifactregistry.googleapis.com \
   run.googleapis.com \
   sqladmin.googleapis.com \
-  redis.googleapis.com \
   compute.googleapis.com \
   servicenetworking.googleapis.com \
   iam.googleapis.com \
@@ -144,29 +140,6 @@ if ! gcloud sql users list \
   create_sql_user
 fi
 
-echo "Ensuring Memorystore Redis instance ${REDIS_INSTANCE}"
-# New instances require AUTH and TLS (port 6378). Transit encryption cannot be
-# turned on for an existing instance: create a new one and move to it.
-if gcloud redis instances describe "${REDIS_INSTANCE}" \
-  --region "${GCP_REGION}" >/dev/null 2>&1; then
-  redis_state="$(gcloud redis instances describe "${REDIS_INSTANCE}" \
-    --region "${GCP_REGION}" --format='csv[no-heading](authEnabled,transitEncryptionMode)')"
-  IFS=, read -r redis_auth redis_tls <<<"${redis_state}"
-  [[ "${redis_auth}" == "True" ]] || warn "Redis ${REDIS_INSTANCE} has AUTH off"
-  [[ "${redis_tls}" == "SERVER_AUTHENTICATION" ]] || warn "Redis ${REDIS_INSTANCE} has in-transit encryption off"
-else
-  gcloud redis instances create "${REDIS_INSTANCE}" \
-    --region "${GCP_REGION}" \
-    --redis-version redis_7_0 \
-    --tier "${REDIS_TIER}" \
-    --size "${REDIS_SIZE_GB}" \
-    --network "projects/${GCP_PROJECT_ID}/global/networks/${VPC_NETWORK}" \
-    --connect-mode private-service-access \
-    --enable-auth \
-    --transit-encryption-mode server-authentication \
-    --quiet
-fi
-
 # The runtime identity needs IAM grants that the GitHub deployer cannot make.
 # A project IAM admin runs this, or runs runtime-service-account.sh directly.
 if [[ "${SETUP_RUNTIME_SERVICE_ACCOUNT:-false}" == "true" ]]; then
@@ -178,8 +151,3 @@ echo "Bootstrap complete."
 echo "Cloud SQL connection name:"
 gcloud sql instances describe "${CLOUD_SQL_INSTANCE}" \
   --format="value(connectionName)"
-echo
-echo "Redis host and port (6378 means TLS; build REDIS_URL as in infra/gcp/README.md):"
-gcloud redis instances describe "${REDIS_INSTANCE}" \
-  --region "${GCP_REGION}" \
-  --format="value(host,port)"

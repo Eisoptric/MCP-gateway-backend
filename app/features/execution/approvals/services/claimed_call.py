@@ -40,15 +40,13 @@ class Executed:
 
 
 def is_uncertain(exc: BaseException) -> bool:
-    """Whether a failed call may still have run. A timeout says nothing about what the upstream did."""
+    """Whether a failed call may still have run. A read/write timeout says nothing about what the upstream did."""
     if isinstance(exc, McpTimeout):
         return True
     return isinstance(exc, TimeoutError) or type(exc).__name__ in {
         "TimeoutException",
-        "ConnectTimeout",
         "ReadTimeout",
         "WriteTimeout",
-        "PoolTimeout",
     }
 
 

@@ -1,7 +1,11 @@
 from types import SimpleNamespace
 
 from app.core.enums import PolicyDecision
-from app.features.policy.policies.services.policy_engine import evaluate_condition, evaluate_rules
+from app.features.policy.policies.services.policy_engine import condition_truth, evaluate_rules
+
+
+def _eval_cond(condition: str, arguments: dict) -> bool:
+    return condition_truth(condition, arguments) is True
 
 
 def _rule(position: int, condition: str, decision: str) -> SimpleNamespace:
@@ -21,11 +25,11 @@ REFUND_RULES = [
 
 
 def test_condition_comparisons():
-    assert evaluate_condition("amount <= 100", {"amount": 50}) is True
-    assert evaluate_condition("amount <= 100", {"amount": 840}) is False
-    assert evaluate_condition("amount > 1000", {"amount": 5000}) is True
-    assert evaluate_condition("true", {}) is True
-    assert evaluate_condition("amount <= 100", {}) is False
+    assert _eval_cond("amount <= 100", {"amount": 50}) is True
+    assert _eval_cond("amount <= 100", {"amount": 840}) is False
+    assert _eval_cond("amount > 1000", {"amount": 5000}) is True
+    assert _eval_cond("true", {}) is True
+    assert _eval_cond("amount <= 100", {}) is False
 
 
 def test_refund_policy_allow():
@@ -45,10 +49,10 @@ def test_refund_policy_deny():
 
 def test_and_conditions():
     assert (
-        evaluate_condition("amount > 100 AND amount <= 1000", {"amount": 840}) is True
+        _eval_cond("amount > 100 AND amount <= 1000", {"amount": 840}) is True
     )
     assert (
-        evaluate_condition("amount > 100 AND amount <= 1000", {"amount": 50}) is False
+        _eval_cond("amount > 100 AND amount <= 1000", {"amount": 50}) is False
     )
 
 
@@ -100,7 +104,7 @@ def test_numeric_strings_compare_as_numbers():
     assert evaluate_rules(CAP_RULES, {"amount": "9"}).decision == PolicyDecision.ALLOW
     assert evaluate_rules(CAP_RULES, {"amount": 9}).decision == PolicyDecision.ALLOW
     assert evaluate_rules(CAP_RULES, {"amount": "1000.5"}).decision == PolicyDecision.DENY
-    assert evaluate_condition('amount > "1000"', {"amount": "9"}) is False
+    assert _eval_cond('amount > "1000"', {"amount": "9"}) is False
 
 
 def test_a_missing_field_does_not_skip_a_restriction():

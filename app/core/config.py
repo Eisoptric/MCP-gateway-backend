@@ -9,7 +9,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/gateway"
-    redis_url: str = "redis://localhost:6379/0"
     default_org_id: str = "org_default"
     default_actor_id: str = "user_operator"
     skip_db_bootstrap: bool = False
@@ -49,6 +48,26 @@ class Settings(BaseSettings):
     db_command_timeout: float = 60.0
     # ISO date (YYYY-MM-DD). After this day, a legacy password can no longer sign in.
     legacy_password_until: str = ""
+    # Public API origin, KMS root, and security/deployment settings (consolidated from os.environ).
+    public_ws_url: str = ""
+    gateway_kms_key: str = ""
+    gateway_require_bound_secrets: bool = False
+    origin_auth_secret: str = ""
+    origin_auth_secret_previous: str = ""
+    origin_auth_header: str = "X-Eisoptric-Origin-Auth"
+    console_proxy_secret: str = ""
+    console_proxy_secret_previous: str = ""
+    expose_api_docs: str = "true"
+    log_level: str = "INFO"
+    log_format: str = ""
+    google_cloud_project: str = ""
+    mcp_oauth_cookie_domain: str = ""
+    gateway_github_oauth_client_id: str = ""
+    gateway_github_oauth_client_secret: str = ""
+    gateway_google_oauth_client_id: str = ""
+    gateway_google_oauth_client_secret: str = ""
+    k_service: str = ""
+    k_revision: str = ""
 
     @field_validator("cors_origins")
     @classmethod
@@ -66,4 +85,6 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    if os.environ.get("IN_PROCESS_RUNTIME", "").strip().lower() == "true":
+        return Settings(_env_file=None)
     return Settings()

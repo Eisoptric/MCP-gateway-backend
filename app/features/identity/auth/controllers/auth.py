@@ -11,20 +11,25 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.features.agent.agents.controllers.agents import serialize_agent
 from app.core.rate_limit import (
     accept_invite_allowed,
-    code_check_allowed,
     login_allowed,
     login_succeeded,
     migration_allowed,
-    reauth_allowed,
     reset_code_allowed,
     reset_code_succeeded,
     signup_allowed,
+)
+from app.features.identity.auth.controllers.auth_mfa import (
+    TotpConfirmRequest,
+    TotpSetupRead,
+    presented_token as _presented_token,
+    require_code_check as _require_code_check,
+    router as mfa_router,
 )
 from app.features.identity.auth.controllers.deps import CurrentUser, SessionDep, require_same_origin
 from app.features.identity.auth.controllers.session_cookie import COOKIE_NAME, clear_session_cookie, set_session_cookie
 from app.features.mcp.servers.controllers.mcp_servers import serialize_mcp_server
 from app.features.tooling.tool_sets.controllers.tool_sets import serialize_tool_set
-from app.models import Employee, User
+from app.models import User
 from app.schemas import (
     AcceptInviteRequest,
     EmployeeRead,
@@ -35,34 +40,26 @@ from app.schemas import (
     LoginPasskeyRequest,
     LoginRequest,
     LoginResponse,
-    LocaleRequest,
     LocaleUpdate,
     McpGatewayRead,
-    MfaCodeRequest,
-    MfaStatus,
     NoticeSettings,
     OrgUserRead,
-    PasskeyCreateRequest,
-    PasskeyRead,
     PasswordChange,
     PhotoUpdate,
     ProfileUpdate,
-    ReauthRequest,
     RegisterRequest,
     ResetPasswordRequest,
     SignupCodeRequest,
     UserRead,
 )
 from app.features.organization.org.services.access import allows, empty_permissions, is_org_admin, normalize_permissions
-from app.features.organization.org.services.organization_service import serialize_organization
-from app.features.platform.admin.services.admin_service import admin_service
+from app.features.organization.org.services.organization_service import serialize_org_user, serialize_organization
 from app.features.identity.auth.services.auth_service import (
     _DUMMY_HASH,
     auth_service,
     check_sign_in,
     hash_token,
     sign_in_hint,
-    verify_password,
 )
 from app.features.identity.auth.services.mfa import mfa_service
 from app.features.identity.auth.services.passkeys import passkey_service
@@ -77,23 +74,17 @@ from app.features.identity.auth.services.mailer import (
     send_signup_code,
 )
 from app.features.organization.org.services.mapping_service import mapping_service
-from app.features.mcp.servers.services.mcp_gateway import mcp_gateway
+from app.features.mcp.servers.services.mcp_gateway import load_org_mcp_snapshot, organization_mcp_snapshot
 from app.features.organization.org.services.member_service import member_service
 from app.features.organization.org.services.accounts import profile_identity
 from app.features.tooling.tool_sets.services.tool_set_service import tool_set_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-async def _require_code_check(request: Request, subject: str | None = None) -> None:
-    if not await code_check_allowed(request, subject):
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "Too many attempts",
-            headers={"Retry-After": "600"},
-        )
+router.include_router(mfa_router)
 _bearer = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
+# Re-exported so tests monkeypatching auth.send_factor_added / auth.send_reauth_code continue to work.
+_REEXPORTED_MAILERS = (send_factor_added, send_reauth_code, TotpSetupRead, TotpConfirmRequest)
 
 
 async def _send_quietly(sender, *args) -> None:
@@ -106,19 +97,6 @@ async def _send_quietly(sender, *args) -> None:
 
 def _too_many(retry_after: str = "600") -> HTTPException:
     return HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many attempts", headers={"Retry-After": retry_after})
-
-
-def serialize_org_user(employee: Employee) -> OrgUserRead:
-    member = employee.user
-    return OrgUserRead(
-        id=employee.id,
-        user_id=employee.user_id,
-        email=member.email if member is not None else "",
-        name=member.name if member is not None else "",
-        title=employee.title,
-        role=employee.role,
-        status=employee.status,
-    )
 
 
 async def serialize_user(session, user: User) -> UserRead:
@@ -151,22 +129,25 @@ async def serialize_user(session, user: User) -> UserRead:
     # Each list needs the access its own endpoint asks for (GET /agents, /mcp-servers, /tool-sets).
     # Without the check, a member with no agent access still received every agent's instructions here.
     agents, servers, tool_sets = [], [], []
+    raw_servers = None
     if allows(permissions, "agents", "read"):
         agents = [
             serialize_agent(agent)
             for agent in await mapping_service.list_org_agents(session, user.organization_id)
             if str((agent.settings or {}).get("origin") or "") != "gateway_mcp"
         ]
-        servers = [
-            serialize_mcp_server(server)
-            for server in await mapping_service.list_mcp_servers(session, user)
-        ]
+        raw_servers = await mapping_service.list_mcp_servers(session, user)
+        servers = [serialize_mcp_server(server) for server in raw_servers]
     if allows(permissions, "policies", "read"):
         tool_sets = [
             serialize_tool_set(item)
             for item in await tool_set_service.list_sets(session, user.organization_id)
         ]
-    snapshot = mcp_gateway.snapshot(user.organization_id)
+    snapshot = (
+        organization_mcp_snapshot(raw_servers)
+        if raw_servers is not None
+        else await load_org_mcp_snapshot(session, user.organization_id)
+    )
     return UserRead(
         id=user.id,
         email=user.email,
@@ -175,7 +156,6 @@ async def serialize_user(session, user: User) -> UserRead:
         status=user.status,
         is_platform_admin=user.is_platform_admin,
         organization=org,
-        enterprise=org,
         employee=employee_read,
         agents=agents,
         mcp_servers=servers,
@@ -196,12 +176,6 @@ async def serialize_user(session, user: User) -> UserRead:
         mfa_setup_required=(user.is_platform_admin or is_org_admin(permissions))
         and not await mfa_service.has_strong_factor(session, user),
     )
-
-
-def _presented_token(request: Request, creds: HTTPAuthorizationCredentials | None) -> str:
-    if creds is not None and creds.scheme.lower() == "bearer":
-        return creds.credentials
-    return request.cookies.get(COOKIE_NAME, "")
 
 
 def _body_token(request: Request, token: str) -> str | None:
@@ -271,7 +245,7 @@ async def register(body: RegisterRequest, request: Request, response: Response, 
         password=body.password,
         code=body.code,
     )
-    user = await admin_service.register_self(
+    user = await auth_service.register_self(
         session,
         name=name,
         email=email,
@@ -405,251 +379,6 @@ async def update_notices(body: NoticeSettings, user: CurrentUser, session: Sessi
     return body
 
 
-class TotpSetupRead(BaseModel):
-    secret: str
-    otpauth_url: str
-    backup_codes: list[str]
-
-
-class TotpConfirmRequest(BaseModel):
-    code: str
-
-
-async def _require_step_up(
-    request: Request, session: SessionDep, creds: HTTPAuthorizationCredentials | None
-) -> None:
-    """Adding a factor needs the same fresh sign-in as removing one.
-
-    Without it a stolen session could enrol its own authenticator and lock the owner out.
-    """
-    await auth_service.require_recent_auth(session, _presented_token(request, creds))
-
-
-@router.post("/totp/setup", response_model=TotpSetupRead)
-async def totp_setup(
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    from app.features.identity.auth.services.totp import begin_setup
-
-    await _require_step_up(request, session, creds)
-    return await begin_setup(session, user)
-
-
-@router.post("/totp/confirm", status_code=204)
-async def totp_confirm(
-    body: TotpConfirmRequest,
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    background: BackgroundTasks,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    from app.features.identity.auth.services.totp import confirm_setup
-
-    await _require_code_check(request, user.id)
-    await _require_step_up(request, session, creds)
-    await confirm_setup(session, user, body.code)
-    background.add_task(send_factor_added, user.email, "totp", user.locale)
-
-
-@router.post("/totp/verify", status_code=204)
-async def totp_verify(body: TotpConfirmRequest, request: Request, user: CurrentUser, session: SessionDep):
-    from app.features.identity.auth.services.totp import verify_user_totp
-
-    await _require_code_check(request, user.id)
-    await verify_user_totp(session, user, body.code)
-
-
-@router.get("/mfa", response_model=MfaStatus)
-async def mfa_status(user: CurrentUser, session: SessionDep):
-    records = await passkey_service.list_passkeys(session, user)
-    return MfaStatus(
-        email_mfa=user.email_mfa,
-        totp=bool(user.totp_enabled and user.totp_secret),
-        passkeys=[PasskeyRead(id=item.id, created_at=item.created_at) for item in records],
-    )
-
-
-@router.post("/mfa/email/code", status_code=204)
-async def mfa_email_code(
-    user: CurrentUser,
-    session: SessionDep,
-    body: LocaleRequest | None = None,
-):
-    code = await mfa_service.request_email_mfa(session, user)
-    try:
-        await send_login_code(user.email, code, user.locale)
-    except HTTPException:
-        await mfa_service.discard_email_mfa(session, user)
-        raise
-
-
-@router.post("/mfa/email", status_code=204)
-async def mfa_email_enable(body: MfaCodeRequest, request: Request, user: CurrentUser, session: SessionDep):
-    await _require_code_check(request, user.id)
-    await mfa_service.enable_email_mfa(session, user, body.code)
-
-
-@router.delete("/mfa/email", status_code=204)
-async def mfa_email_disable(
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    await auth_service.require_recent_auth(session, _presented_token(request, creds))
-    await mfa_service.disable_email_mfa(session, user)
-
-
-@router.post("/passkeys/options")
-async def passkey_options(
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    await _require_step_up(request, session, creds)
-    return await passkey_service.registration_options(session, request, user)
-
-
-@router.post("/passkeys", response_model=PasskeyRead, status_code=201)
-async def create_passkey(
-    body: PasskeyCreateRequest,
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    background: BackgroundTasks,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    await _require_step_up(request, session, creds)
-    record = await passkey_service.register(session, request, user, body.credential)
-    background.add_task(send_factor_added, user.email, "passkey", user.locale)
-    return PasskeyRead(id=record.id, created_at=record.created_at)
-
-
-@router.delete("/passkeys/{passkey_id}", status_code=204)
-async def delete_passkey(
-    passkey_id: str,
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    await auth_service.require_recent_auth(session, _presented_token(request, creds))
-    await passkey_service.delete(session, user, passkey_id)
-
-
-@router.post("/reauth", status_code=204)
-async def reauthenticate(
-    body: ReauthRequest,
-    request: Request,
-    user: CurrentUser,
-    session: SessionDep,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-):
-    token = _presented_token(request, creds)
-    if not await reauth_allowed(user.id):
-        raise _too_many("900")
-    if body.credential:
-        # A passkey is a strong factor on its own, as it is when it finishes a sign-in.
-        await passkey_service.reauth_verify(session, request, user, body.credential)
-    elif body.password or body.code:
-        # Step-up asks for the same second factor as sign-in. With the password alone, a stolen
-        # session plus a phished password could enrol the attacker's own passkey.
-        factor = await _step_up_factor(session, user)
-        if factor == "passkey":
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                {"message": "Confirm with your passkey", "second_factor": "passkey"},
-            )
-        if factor == "totp" and not (body.totp_code or "").strip():
-            # 403, not 401: the console treats a 401 as a signed-out session.
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                {"message": "Enter the code from your authenticator app", "second_factor": "totp"},
-            )
-        if factor == "email" and not body.password:
-            # The emailed code is this account's second factor, so it cannot stand in for the
-            # password. Refused before the code is checked, so it still works with the password.
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                {"message": "Enter your password as well as the emailed code", "second_factor": "email"},
-            )
-        if body.password:
-            if not await in_thread(verify_password, body.password, user.password_hash):
-                raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Current password is incorrect")
-        else:
-            await mfa_service.consume_reauth_code(session, user, body.code or "")
-        if factor == "email":
-            if not (body.code or "").strip():
-                # As at sign-in, the code is sent once the password is right.
-                await _send_step_up_code(session, user)
-                raise HTTPException(
-                    status.HTTP_403_FORBIDDEN,
-                    {"message": "Enter the code we emailed you", "second_factor": "email"},
-                )
-            await _require_code_check(request, user.id)
-            await mfa_service.consume_reauth_code(session, user, body.code or "")
-        if factor == "totp":
-            from app.features.identity.auth.services.totp import verify_user_totp
-
-            await _require_code_check(request, user.id)
-            await verify_user_totp(session, user, body.totp_code or "")
-    else:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Reauthentication required")
-    await auth_service.mark_session_authenticated(session, token)
-
-
-async def _step_up_factor(session, user: User) -> str | None:
-    """The second factor step-up needs besides the password or emailed code, if any.
-
-    An authenticator app is asked for directly. An account whose only strong factor is a passkey
-    confirms with the passkey itself. An account that signs in with an emailed code gives the
-    password and that code, as it does at sign-in.
-    """
-    if user.totp_enabled and user.totp_secret:
-        return "totp"
-    if await mfa_service.has_strong_factor(session, user):
-        return "passkey"
-    if user.email_mfa:
-        return "email"
-    return None
-
-
-async def _send_step_up_code(session, user: User) -> None:
-    try:
-        code = await mfa_service.request_reauth_code(session, user)
-    except HTTPException as exc:
-        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-            # One was sent within the last minute. Still answer with the factor, not a 429, so
-            # the form shows where to enter that code.
-            return
-        raise
-    try:
-        await send_reauth_code(user.email, code, user.locale)
-    except HTTPException:
-        await mfa_service.discard_reauth_code(session, user)
-        raise
-
-
-@router.post("/reauth/email/code", status_code=204)
-async def reauth_email_code(user: CurrentUser, session: SessionDep):
-    code = await mfa_service.request_reauth_code(session, user)
-    try:
-        await send_reauth_code(user.email, code, user.locale)
-    except HTTPException:
-        await mfa_service.discard_reauth_code(session, user)
-        raise
-
-
-@router.post("/reauth/passkey/options")
-async def reauth_passkey_options(request: Request, user: CurrentUser, session: SessionDep):
-    return await passkey_service.reauth_options(session, request, user)
-
-
 @router.post("/email/confirm", response_model=UserRead)
 async def confirm_email_change(
     body: EmailChangeConfirm,
@@ -746,19 +475,13 @@ async def update_me(
     next_email = body.email.strip().lower()
     changing = next_email != user.email
     if changing:
-        # Check before writing anything: the session commits on HTTPException.
         await auth_service.require_recent_auth(session, _presented_token(request, creds))
-    await auth_service.update_profile(session, user, name=body.name, email=user.email)
-    if changing:
         current_code, next_code = await mfa_service.begin_email_change(session, user, next_email)
         pending = True
-        try:
-            await send_email_change_code(user.email, current_code, "email_current", user.locale)
-            if next_code is not None:
-                await send_email_change_code(next_email, next_code, "email_next", user.locale)
-        except HTTPException:
-            await mfa_service.discard_email_change(session, user)
-            raise
+        await send_email_change_code(user.email, current_code, "email_current", user.locale)
+        if next_code is not None:
+            await send_email_change_code(next_email, next_code, "email_next", user.locale)
+    await auth_service.update_profile(session, user, name=body.name)
     await mapping_service.bind_workspace(session, user)
     read = await serialize_user(session, user)
     if pending:

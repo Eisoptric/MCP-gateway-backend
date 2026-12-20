@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import os
 
 from fastapi import Request, Response
 
 from app.core.config import get_settings
+from app.shared.runtime import is_cloud_run
 
 COOKIE_NAME = "eisoptric_session"
 
@@ -14,7 +14,7 @@ def cookie_secure(request: Request) -> bool:
 
     Production always sets Secure. Request headers (Origin, X-Forwarded-Proto) cannot turn it off there.
     """
-    if os.environ.get("K_SERVICE", "").strip():
+    if is_cloud_run():
         return True
     if request.url.scheme == "https":
         return True

@@ -114,22 +114,39 @@ class ApprovalService:
             session, action, agent=agent
         )
         if decision.decision == PolicyDecision.DENY:
-            await self._decide(session, approval, REJECT, actor_id)
+            from app.db.database import error_side_effect
+
+            approval_id, action_id, run_id, org_id, tool_name = (
+                approval.id,
+                action.id,
+                run.id,
+                run.organization_id,
+                action.tool,
+            )
+            async with error_side_effect(session) as target:
+                fresh_approval = await target.get(Approval, approval_id)
+                if fresh_approval is not None:
+                    await self._decide(target, fresh_approval, REJECT, actor_id)
+                fresh_action = await target.get(Action, action_id)
+                if fresh_action is not None:
+                    fresh_action.status = ActionStatus.DENIED
+                fresh_run = await target.get(Run, run_id)
+                if fresh_run is not None:
+                    fresh_run.status = RunStatus.FAILED
+                await audit_service.log(
+                    target,
+                    event=AuditEvent.RUN_FAILED,
+                    actor_type=ActorType.SYSTEM,
+                    actor_id="gateway",
+                    organization_id=org_id,
+                    run_id=run_id,
+                    action_id=action_id,
+                    tool=tool_name,
+                    result="policy_deny_on_approve",
+                    payload={"source": "gateway_mcp"} if mapped else None,
+                )
             action.status = ActionStatus.DENIED
             run.status = RunStatus.FAILED
-            await session.flush()
-            await audit_service.log(
-                session,
-                event=AuditEvent.RUN_FAILED,
-                actor_type=ActorType.SYSTEM,
-                actor_id="gateway",
-                organization_id=run.organization_id,
-                run_id=run.id,
-                action_id=action.id,
-                tool=action.tool,
-                result="policy_deny_on_approve",
-                payload={"source": "gateway_mcp"} if mapped else None,
-            )
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
                 "Policy no longer allows this action",
@@ -222,7 +239,7 @@ class ApprovalService:
         approval = result.scalar_one_or_none()
         if approval is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Approval not found")
-        if await expire_if_due(session, approval, utcnow()):
+        if await self._expire_if_due_isolated(session, approval):
             raise HTTPException(status.HTTP_409_CONFLICT, "Approval expired")
         if not approval.is_pending:
             raise HTTPException(status.HTTP_409_CONFLICT, "Approval is not pending")
@@ -390,6 +407,15 @@ class ApprovalService:
         )
         if duplicate is not None:
             raise HTTPException(status.HTTP_409_CONFLICT, "This member already decided")
+        counts = await self._tally(session, approval, extra_employee_id=employee.id)
+        prepared: _Prepared | None = None
+        if _requirements_met(counts):
+            prepared = await self._prepare_execution(session, approval, action, agent, execution_arguments)
+            # Policy is evaluated again on the exact arguments that are about to run.
+            await self._revalidate_quorum(session, approval, action, agent, prepared.arguments)
+            counts = await self._tally(session, approval, extra_employee_id=employee.id)
+            if not _requirements_met(counts):
+                prepared = None
         vote = ApprovalDecision(
             id=new_id("vote"),
             approval_id=approval.id,
@@ -398,21 +424,6 @@ class ApprovalService:
         )
         session.add(vote)
         await session.flush()
-        counts = await self._tally(session, approval)
-        prepared: _Prepared | None = None
-        if _requirements_met(counts):
-            try:
-                prepared = await self._prepare_execution(session, approval, action, agent, execution_arguments)
-            except HTTPException:
-                # Keep the approval open so this member can vote again with the arguments.
-                await session.delete(vote)
-                await session.flush()
-                raise
-            # Policy is evaluated again on the exact arguments that are about to run.
-            await self._revalidate_quorum(session, approval, action, agent, prepared.arguments)
-            counts = await self._tally(session, approval)
-            if not _requirements_met(counts):
-                prepared = None
         progress = _progress_text(counts)
         await audit_service.log(
             session,
@@ -603,12 +614,21 @@ class ApprovalService:
         else:
             _tool, fresh = await run_service.evaluate_action_policy(session, action, agent=agent)
         if fresh.decision == PolicyDecision.DENY:
-            if await approval_lifecycle.move(session, approval, REJECT, now=utcnow()):
-                action.status = ActionStatus.DENIED
-                run = await session.get(Run, approval.run_id)
-                if run is not None:
-                    run.status = RunStatus.FAILED
-                await session.flush()
+            from app.db.database import error_side_effect
+
+            approval_id, action_id, run_id = approval.id, action.id, approval.run_id
+            async with error_side_effect(session) as target:
+                fresh_approval = await target.get(Approval, approval_id)
+                if fresh_approval is not None and await approval_lifecycle.move(
+                    target, fresh_approval, REJECT, now=utcnow()
+                ):
+                    fresh_action = await target.get(Action, action_id)
+                    if fresh_action is not None:
+                        fresh_action.status = ActionStatus.DENIED
+                    fresh_run = await target.get(Run, run_id)
+                    if fresh_run is not None:
+                        fresh_run.status = RunStatus.FAILED
+            action.status = ActionStatus.DENIED
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Policy no longer allows this action")
         await self._revalidate_versions(session, approval, action, fresh)
         await audit_service.log(
@@ -654,7 +674,7 @@ class ApprovalService:
                     result="invalidated",
                     payload={"approval_id": approval.id, "reason": reason},
                 )
-            await session.flush()
+            await session.commit()
         raise HTTPException(status.HTTP_409_CONFLICT, "Approval no longer matches this operation")
 
     async def _still_active(self, session: AsyncSession, user_id: str) -> bool:
@@ -664,8 +684,21 @@ class ApprovalService:
         employee = await session.scalar(select(Employee).where(Employee.user_id == user_id))
         return employee is not None and employee.status == "active"
 
+    async def _expire_if_due_isolated(self, session: AsyncSession, approval: Approval) -> bool:
+        from app.db.database import error_side_effect
+
+        now = utcnow()
+        if approval.is_expired:
+            return True
+        if approval.due_phase(now) is None:
+            return False
+        approval_id = approval.id
+        async with error_side_effect(session) as target:
+            fresh_approval = await target.get(Approval, approval_id)
+            return bool(fresh_approval is not None and await expire_if_due(target, fresh_approval, now))
+
     async def _ensure_open(self, session: AsyncSession, approval: Approval) -> None:
-        if await expire_if_due(session, approval, utcnow()):
+        if await self._expire_if_due_isolated(session, approval):
             raise HTTPException(status.HTTP_409_CONFLICT, "Approval expired")
         if approval.execution_started:
             raise HTTPException(status.HTTP_409_CONFLICT, "Approval is not pending")
@@ -740,7 +773,13 @@ class ApprovalService:
             for spec, (got, need) in zip(specs, counts, strict=True)
         ]
 
-    async def _tally(self, session: AsyncSession, approval: Approval) -> list[tuple[int, int]]:
+    async def _tally(
+        self,
+        session: AsyncSession,
+        approval: Approval,
+        *,
+        extra_employee_id: str | None = None,
+    ) -> list[tuple[int, int]]:
         result = await session.execute(
             select(ApprovalDecision).where(
                 ApprovalDecision.approval_id == approval.id,
@@ -748,24 +787,26 @@ class ApprovalService:
             )
             .order_by(ApprovalDecision.created_at, ApprovalDecision.id)
         )
-        votes = list(result.scalars().all())
+        voters = [item.employee_id for item in result.scalars().all()]
+        if extra_employee_id is not None:
+            voters.append(extra_employee_id)
+        voters = list(dict.fromkeys(voters))
         specs = approval.requirements
         if not specs:
-            return [(len(votes), approval.votes_needed)]
+            return [(len(voters), approval.votes_needed)]
         # A disabled group fills no seats, so its requirement cannot be met until it is active again.
         rows = await session.execute(
             select(GroupMember)
             .join(Group, Group.id == GroupMember.group_id)
             .where(
                 GroupMember.group_id.in_([item["group_id"] for item in specs]),
-                GroupMember.employee_id.in_([item.employee_id for item in votes] or [""]),
+                GroupMember.employee_id.in_(voters or [""]),
                 Group.status == "active",
             )
         )
         memberships: dict[str, set[str]] = {}
         for member in rows.scalars().all():
             memberships.setdefault(member.employee_id, set()).add(member.group_id)
-        voters = list(dict.fromkeys(item.employee_id for item in votes))
         return _assign_votes(voters, memberships, specs)
 
 

@@ -2,13 +2,13 @@
 venv
 __pycache__
 .pytest_cache
+.ruff_cache
 .git
 .github
 .gitignore
 infra
 *.md
 tests
-.pytest_cache
 .mypy_cache
 *.db
 .DS_Store

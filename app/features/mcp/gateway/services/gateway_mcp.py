@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -16,129 +14,27 @@ from app.features.execution.activity.services.audit_service import audit_service
 from app.features.execution.activity.services.zero_access import PAYLOAD_ENCRYPTION, action_digest, is_zero_access
 from app.features.execution.activity.services.content_seal import policy_fields
 from app.features.execution.approvals.services.approval_arguments import digest_matches, open_result, server_sealed
+from app.features.mcp.gateway.services.client_agents import (
+    MAX_AGENTS_PER_CLIENT as MAX_AGENTS_PER_CLIENT,
+    MAX_AGENTS_PER_USER as MAX_AGENTS_PER_USER,
+    ClientAgentMixin,
+)
 from app.features.mcp.gateway.services.mcp_sessions import mcp_sessions
 from app.features.mcp.servers.services.mcp_remote import call_remote_tool, split_reply
 from app.features.policy.policies.services.policy_engine import policy_engine
 
 
-def rpc_result(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "result": result}
-
-
-GATEWAY_RUN_ARGUMENT = "gatewayRunId"
-
-
-def _with_run_argument(schema: dict[str, Any] | None) -> dict[str, Any]:
-    base = dict(schema) if isinstance(schema, dict) else {}
-    if base.get("type") not in {None, "object"}:
-        return base
-    properties = dict(base.get("properties") or {})
-    properties.setdefault(
-        GATEWAY_RUN_ARGUMENT,
-        {
-            "type": "string",
-            "description": (
-                "Leave this out on the first call. If Eisoptric returns approval_required, wait for approval, "
-                "then call this same tool again with the same arguments and set gatewayRunId to the value in that error. "
-                "If Eisoptric returns approval_rejected for that id, leave gatewayRunId out to start a separate request."
-            ),
-        },
-    )
-    base["type"] = "object"
-    base["properties"] = properties
-    return base
-
-
-def _take_run_argument(arguments: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    clean = dict(arguments)
-    raw = clean.pop(GATEWAY_RUN_ARGUMENT, None)
-    return clean, raw.strip() if isinstance(raw, str) else ""
-
-
-def _approval_notice(
-    request_id: Any,
-    code: int,
-    message: str,
-    approval: Approval,
-    tool_name: str,
-    *,
-    status: str,
-    reason: str = "",
-    phase: str = "",
-    policy_id: str | None = None,
-) -> dict[str, Any]:
-    data = {
-        "approval_id": approval.id,
-        "run_id": approval.run_id,
-        "action_id": approval.action_id,
-        "tool": tool_name,
-        "status": status,
-        "gatewayRunId": approval.run_id,
-        "argument": GATEWAY_RUN_ARGUMENT,
-    }
-    if reason:
-        data["reason"] = reason
-    if phase:
-        data["phase"] = phase
-    if status == "pending":
-        from app.features.mcp.gateway.services.agent_messages import pending_fields
-
-        data.update(pending_fields(message, approval.id, policy_id))
-    return rpc_error(request_id, code, message, data)
-
-
-def _approval_required_message(tool_name: str, run_id: str) -> str:
-    from app.features.mcp.gateway.services.agent_messages import approval_pending
-
-    return approval_pending(tool_name, run_id)
-
-
-def _approval_rejected_message(run_id: str) -> str:
-    return (
-        f'approval_rejected. A person rejected gatewayRunId "{run_id}". '
-        "Do not call this tool again with that gatewayRunId. "
-        "To ask again, call it once more and leave gatewayRunId out."
-    )
-
-
-def _approval_expired(request_id: Any, approval: Approval, phase: str, tool_name: str = "") -> dict[str, Any]:
-    phase = phase or "pending"
-    if phase == "resubmit":
-        message = (
-            f'approval_expired. The resubmit window for gatewayRunId "{approval.run_id}" has passed. '
-            "Leave gatewayRunId out to start a separate request."
-        )
-    else:
-        message = (
-            f'approval_expired. gatewayRunId "{approval.run_id}" expired before anyone approved it. '
-            "Leave gatewayRunId out to start a separate request."
-        )
-    return _approval_notice(
-        request_id,
-        -32006,
-        message,
-        approval,
-        tool_name,
-        status="expired",
-        reason="APPROVAL_EXPIRED",
-        phase=phase,
-    )
-
-
-def rpc_error(request_id: Any, code: int, message: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
-    error: dict[str, Any] = {"code": code, "message": message}
-    if data:
-        error["data"] = data
-    return {"jsonrpc": "2.0", "id": request_id, "error": error}
-
-
-def _unknown_run(request_id: Any) -> dict[str, Any]:
-    return rpc_error(
-        request_id,
-        -32000,
-        "unknown_run. This gatewayRunId was not issued to this agent. Leave gatewayRunId out to start a separate request.",
-        {"argument": GATEWAY_RUN_ARGUMENT, "reason": "UNKNOWN_RUN"},
-    )
+from app.features.mcp.gateway.services.jsonrpc import (
+    approval_expired as _approval_expired,
+    approval_notice as _approval_notice,
+    approval_rejected_message as _approval_rejected_message,
+    approval_required_message as _approval_required_message,
+    rpc_error,
+    rpc_result,
+    take_run_argument as _take_run_argument,
+    unknown_run as _unknown_run,
+    with_run_argument as _with_run_argument,
+)
 
 
 def _same_arguments(organization_id: str, action: Action, approval: Approval, arguments: dict[str, Any]) -> bool:
@@ -156,11 +52,6 @@ def _same_arguments(organization_id: str, action: Action, approval: Approval, ar
         return False
 
 
-# Agent-created MCP Gateway agents. One OAuth client can name several products, but not without bound.
-MAX_AGENTS_PER_CLIENT = 5
-MAX_AGENTS_PER_USER = 25
-
-
 MAX_PENDING_APPROVALS_PER_AGENT = 100
 
 # A person or a rule closed the request. Expiry has its own message.
@@ -173,7 +64,8 @@ _STARTED_REPLY = {
 }
 LAST_SEEN_EVERY_SECONDS = 30
 
-class GatewayMcp:
+
+class GatewayMcp(ClientAgentMixin):
     async def handle(
         self,
         session: AsyncSession,
@@ -264,278 +156,6 @@ class GatewayMcp:
             )
         return rpc_error(request_id, -32601, "Method not found")
 
-    async def _client_for_call(
-        self,
-        session: AsyncSession,
-        user: User,
-        agent_id: str,
-        profile_id: str,
-        client_name: str,
-        client_id: str,
-    ) -> Agent | None:
-        if agent_id:
-            agent = await session.get(Agent, agent_id)
-            return agent if self._owns(agent, user, client_id) else None
-        if not profile_id or not client_name or not client_id:
-            return None
-        return await self._client_agent(session, user, profile_id, client_name, client_id)
-
-    def _owns(self, agent: Agent | None, user: User, client_id: str) -> bool:
-        if agent is None or agent.organization_id != user.organization_id or not client_id:
-            return False
-        settings = agent.settings or {}
-        return (
-            settings.get("origin") == "gateway_mcp"
-            and settings.get("registered_user_id") == user.id
-            and settings.get("client_id") == client_id
-        )
-
-    def _legacy_id(self, profile_id: str, name: str, client_id: str) -> str:
-        digest = hashlib.sha256(f"{profile_id}\n{client_id}\n{name}".encode()).hexdigest()[:24]
-        return f"mcp_{digest}"
-
-    def _stable_id(self, profile_id: str, user_id: str, name: str) -> str:
-        digest = hashlib.sha256(f"{profile_id}\n{user_id}\n{name}".encode()).hexdigest()[:24]
-        return f"mcp_{digest}"
-
-    def _product_name(self, params: dict[str, Any], client_name: str) -> str:
-        info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
-        name = str(info.get("name") or client_name or "Agent").strip()
-        return name[:255] or "Agent"
-
-    async def _connect_client(
-        self,
-        session: AsyncSession,
-        user: User,
-        agent_id: str,
-        profile_id: str,
-        params: dict[str, Any],
-        client_id: str = "",
-        client_name: str = "",
-    ) -> str:
-        """Create or refresh the agent for this client. Returns an error message when refused."""
-        if not client_id:
-            return ""
-        name = self._product_name(params, client_name)
-        existing = await session.get(Agent, agent_id) if agent_id else None
-        if existing is not None and not self._owns(existing, user, client_id):
-            return ""
-        agent = existing or await self._owned_client_agent(session, user, profile_id, name, client_id)
-        locked = False
-        if agent is None:
-            # Initializes with different names each find no agent and each pass the count below,
-            # so together they could pass the limit. They take turns on the user's row instead.
-            await self._lock_user(session, user)
-            locked = True
-            # A request that waited reuses what the one before it created, rather than counting it.
-            agent = await self._owned_client_agent(session, user, profile_id, name, client_id)
-        if agent is None:
-            refused = await self._over_agent_limit(session, user, client_id)
-            if refused:
-                return refused
-            agent = await self._new_client_agent(session, user, profile_id, name, client_id)
-            if agent is None:
-                return ""
-        settings = dict(agent.settings or {})
-        current_profile = str(settings.get("profile_id") or "")
-        current_user = str(settings.get("registered_user_id") or "")
-        if current_profile and current_profile != profile_id:
-            return ""
-        if current_user and current_user != user.id:
-            return ""
-        settings["origin"] = "gateway_mcp"
-        settings["profile_id"] = current_profile or profile_id
-        settings["registered_user_id"] = user.id
-        settings["client_id"] = client_id
-        settings["client_name"] = name
-        agent.settings = settings
-        agent.name = name
-        agent.last_seen_at = utcnow()
-        await session.flush()
-        if locked:
-            # The row lock lasts until the transaction ends. Release it now: a tools/call that
-            # created its agent here would otherwise hold it through policy evaluation.
-            await session.commit()
-        return ""
-
-    async def _owned_client_agent(
-        self,
-        session: AsyncSession,
-        user: User,
-        profile_id: str,
-        name: str,
-        client_id: str,
-    ) -> Agent | None:
-        agent = await self._find_client_agent(session, user, profile_id, name, client_id)
-        # Registration names and redirect URIs are self-reported, not proof of app identity.
-        # A new client must receive its own agent and explicit tool assignments.
-        return agent if agent is not None and self._owns(agent, user, client_id) else None
-
-    async def _lock_user(self, session: AsyncSession, user: User) -> None:
-        # NO KEY UPDATE, not UPDATE: rows that reference the user (their foreign-key checks take
-        # KEY SHARE) can still be written meanwhile. SQLite has no row locks and ignores it.
-        await session.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
-
-    async def _new_client_agent(
-        self,
-        session: AsyncSession,
-        user: User,
-        profile_id: str,
-        name: str,
-        client_id: str,
-    ) -> Agent | None:
-        """Insert this client's agent, or take the one a concurrent initialize just inserted.
-
-        A client can send two initialize requests at once. Both find no agent and both pick the
-        same id, so the second insert must not turn into a 500. None means no usable agent.
-        """
-        for ident in (self._stable_id(profile_id, user.id, name), self._legacy_id(profile_id, name, client_id)):
-            taken = await session.get(Agent, ident)
-            if taken is None:
-                return await self._insert_client_agent(session, user, ident, name, client_id)
-            # The other request may have committed after our lookup; its agent is ours to use.
-            if self._owns(taken, user, client_id):
-                return taken
-            # Another client of this user holds the stable id; the legacy id includes the client.
-        return None
-
-    async def _insert_client_agent(
-        self,
-        session: AsyncSession,
-        user: User,
-        ident: str,
-        name: str,
-        client_id: str,
-    ) -> Agent | None:
-        agent = Agent(
-            id=ident,
-            organization_id=user.organization_id,
-            name=name,
-            description="",
-            settings={"created_client_id": client_id},
-        )
-        try:
-            # A savepoint, so losing the race leaves the rest of this request's transaction intact.
-            async with session.begin_nested():
-                session.add(agent)
-                await session.flush()
-        except IntegrityError:
-            # The other initialize inserted this id first. The ownership check still decides
-            # whether this client may use it.
-            winner = await session.get(Agent, ident, populate_existing=True)
-            if winner is None:
-                # No row with this id, so the failure was not the race. Let it surface.
-                raise
-            return winner if self._owns(winner, user, client_id) else None
-        return agent
-
-    async def _over_agent_limit(self, session: AsyncSession, user: User, client_id: str) -> str:
-        result = await session.execute(select(Agent).where(Agent.organization_id == user.organization_id))
-        mine = [
-            agent
-            for agent in result.scalars().all()
-            if (agent.settings or {}).get("origin") == "gateway_mcp"
-            and (agent.settings or {}).get("registered_user_id") == user.id
-        ]
-        if len(mine) >= MAX_AGENTS_PER_USER:
-            return "agent_limit. This account already has the maximum number of connected agents. Remove one in Eisoptric first."
-        from_client = [
-            agent
-            for agent in mine
-            if str((agent.settings or {}).get("created_client_id") or (agent.settings or {}).get("client_id") or "") == client_id
-        ]
-        if len(from_client) >= MAX_AGENTS_PER_CLIENT:
-            return "agent_limit. This connection already created the maximum number of agents. Reuse an existing client name."
-        return ""
-
-    async def _find_client_agent(
-        self,
-        session: AsyncSession,
-        user: User,
-        profile_id: str,
-        name: str,
-        client_id: str,
-    ) -> Agent | None:
-        matches: list[Agent] = []
-        for ident in (self._stable_id(profile_id, user.id, name), self._legacy_id(profile_id, name, client_id)):
-            direct = await session.get(Agent, ident)
-            if self._same_client(direct, user, profile_id, name) and direct not in matches:
-                matches.append(direct)
-        for agent in await self._profile_agents(session, user, profile_id):
-            if self._same_client(agent, user, profile_id, name) and agent not in matches:
-                matches.append(agent)
-        if not matches:
-            return None
-        # This client's own agent first, so a refused takeover still finds the agent it was given.
-        matches.sort(
-            key=lambda agent: (
-                (agent.settings or {}).get("client_id") != client_id,
-                agent.tool_set_id is None,
-                agent.created_at,
-            )
-        )
-        return matches[0]
-
-    def _same_client(self, agent: Agent | None, user: User, profile_id: str, name: str) -> bool:
-        if agent is None or agent.organization_id != user.organization_id:
-            return False
-        settings = agent.settings or {}
-        if settings.get("origin") != "gateway_mcp":
-            return False
-        if settings.get("registered_user_id") != user.id:
-            return False
-        if str(settings.get("profile_id") or "") not in {"", profile_id}:
-            return False
-        stored = str(settings.get("client_name") or agent.name or "")
-        return stored == name
-
-    async def _client_agent(
-        self,
-        session: AsyncSession,
-        user: User,
-        profile_id: str,
-        client_name: str,
-        client_id: str,
-    ) -> Agent | None:
-        name = client_name.strip()[:255] or "Agent"
-        found = await self._find_client_agent(session, user, profile_id, name, client_id)
-        if found is not None and self._owns(found, user, client_id):
-            return found
-        return None
-
-    async def _profile_agents(self, session: AsyncSession, user: User, profile_id: str) -> list[Agent]:
-        result = await session.execute(
-            select(Agent)
-            .where(Agent.organization_id == user.organization_id)
-            .order_by(Agent.last_seen_at.desc())
-        )
-        matched: list[Agent] = []
-        for agent in result.scalars().all():
-            settings = agent.settings or {}
-            if settings.get("origin") == "gateway_mcp" and settings.get("profile_id") == profile_id:
-                matched.append(agent)
-        return matched
-
-    async def _bind_profile(
-        self,
-        session: AsyncSession,
-        agent_id: str,
-        user: User,
-        profile_id: str,
-        client_id: str,
-    ) -> None:
-        if not profile_id or not agent_id or not client_id:
-            return
-        agent = await session.get(Agent, agent_id)
-        if not self._owns(agent, user, client_id):
-            return
-        settings = dict(agent.settings or {})
-        if settings.get("profile_id"):
-            return
-        settings["profile_id"] = profile_id
-        agent.settings = settings
-        await session.flush()
-
     async def _pending_for(self, session: AsyncSession, agent: Agent) -> int:
         from sqlalchemy import func
 
@@ -571,43 +191,48 @@ class GatewayMcp:
         return rows
 
     async def _next_audit_no(self, session: AsyncSession, organization_id: str) -> int:
+        """Increment and commit the org counter immediately so the row lock is never
+        held across policy evaluation, ML-KEM wrapping, or upstream OAuth token refresh."""
+        from app.db.database import standalone_counter
+
         event = AuditEvent.TOOL_REQUESTED.value
-        # The counter row exists after an organization's first call, so this is the usual path.
-        value = await session.scalar(
-            text(
-                """
-                UPDATE audit_counters SET value = value + 1
-                WHERE organization_id = :org AND event = :event
-                RETURNING value
-                """
-            ),
-            {"org": organization_id, "event": event},
-        )
-        if value is not None:
-            return int(value)
-        # First call: start from the rows that already exist. This count ran on every call
-        # before, against the largest table, even when the row was there.
-        # Each parameter is used twice, so each use states its type. Left to itself PostgreSQL
-        # reads one use as varchar and the other as text and refuses the statement
-        # ("inconsistent types deduced for parameter $1"); SQLite never checks.
-        value = await session.scalar(
-            text(
-                """
-                INSERT INTO audit_counters (organization_id, event, value)
-                VALUES (
-                    CAST(:org AS VARCHAR),
-                    CAST(:event AS VARCHAR),
-                    (SELECT COALESCE(COUNT(*), 0) + 1 FROM audit_logs
-                     WHERE organization_id = CAST(:org AS VARCHAR) AND event = CAST(:event AS VARCHAR))
-                )
-                ON CONFLICT (organization_id, event)
-                DO UPDATE SET value = audit_counters.value + 1
-                RETURNING value
-                """
-            ),
-            {"org": organization_id, "event": event},
-        )
-        return int(value or 1)
+        async with standalone_counter(session) as target:
+            # The counter row exists after an organization's first call, so this is the usual path.
+            value = await target.scalar(
+                text(
+                    """
+                    UPDATE audit_counters SET value = value + 1
+                    WHERE organization_id = :org AND event = :event
+                    RETURNING value
+                    """
+                ),
+                {"org": organization_id, "event": event},
+            )
+            if value is not None:
+                return int(value)
+            # First call: start from the rows that already exist. This count ran on every call
+            # before, against the largest table, even when the row was there.
+            # Each parameter is used twice, so each use states its type. Left to itself PostgreSQL
+            # reads one use as varchar and the other as text and refuses the statement
+            # ("inconsistent types deduced for parameter $1"); SQLite never checks.
+            value = await target.scalar(
+                text(
+                    """
+                    INSERT INTO audit_counters (organization_id, event, value)
+                    VALUES (
+                        CAST(:org AS VARCHAR),
+                        CAST(:event AS VARCHAR),
+                        (SELECT COALESCE(COUNT(*), 0) + 1 FROM audit_logs
+                         WHERE organization_id = CAST(:org AS VARCHAR) AND event = CAST(:event AS VARCHAR))
+                    )
+                    ON CONFLICT (organization_id, event)
+                    DO UPDATE SET value = audit_counters.value + 1
+                    RETURNING value
+                    """
+                ),
+                {"org": organization_id, "event": event},
+            )
+            return int(value or 1)
 
     async def _audit(self, session: AsyncSession, **kwargs: Any) -> None:
         payload = kwargs.get("payload") if isinstance(kwargs.get("payload"), dict) else {}
@@ -626,7 +251,6 @@ class GatewayMcp:
         message: dict[str, Any],
     ) -> dict[str, Any]:
         arguments, run_id = _take_run_argument(arguments)
-        action_id = ""
         match = next(((tool, item) for tool, item in await self._exposed(session, agent) if tool.name == name), None)
         if match is None:
             audit_no = await self._next_audit_no(session, agent.organization_id)
@@ -641,7 +265,7 @@ class GatewayMcp:
                 payload={
                     "audit_no": audit_no,
                     "run_id": run_id,
-                    "action_id": action_id,
+                    "action_id": "",
                     "arguments": arguments,
                     "raw_request": message,
                     "reason": "Agent is not allowed to call this tool",
@@ -656,7 +280,7 @@ class GatewayMcp:
                 return _unknown_run(request_id)
         audit_no = await self._next_audit_no(session, agent.organization_id)
         server_name = tool.mcp_server.name if tool.mcp_server is not None else ""
-        stamp = {"audit_no": audit_no, "run_id": run_id, "action_id": action_id, "server_name": server_name}
+        stamp = {"audit_no": audit_no, "run_id": run_id, "action_id": "", "server_name": server_name}
         await self._audit(
             session,
             event=AuditEvent.TOOL_REQUESTED,
@@ -692,7 +316,7 @@ class GatewayMcp:
                 "policy_fields": policy_fields(decision.matched_rule),
                 "agent_id": agent.id,
                 "run_id": run_id,
-                "action_id": action_id,
+                "action_id": "",
                 "audit_no": audit_no,
                 "server_name": server_name,
             },
@@ -700,7 +324,12 @@ class GatewayMcp:
         if decision.decision == PolicyDecision.DENY:
             from app.features.mcp.gateway.services.agent_messages import deny_error
 
-            return deny_error(request_id, reason=decision.reason, policy_id=decision.policy_id)
+            return deny_error(
+                request_id,
+                reason=decision.reason,
+                policy_id=decision.policy_id,
+                reason_code=decision.reason_code,
+            )
         if decision.decision == PolicyDecision.APPROVAL_REQUIRED or item.approval:
             return await self._approval_call(
                 session,
@@ -710,7 +339,6 @@ class GatewayMcp:
                 request_id,
                 arguments=arguments,
                 run_id=run_id,
-                action_id=action_id,
                 audit_no=audit_no,
                 decision=decision,
             )
@@ -719,27 +347,30 @@ class GatewayMcp:
         except Exception as exc:
             # The request record is already committed. Say how the call ended, so an attempt
             # that reached the upstream does not look like one that is still running.
+            from app.db.database import error_side_effect
             from app.features.execution.approvals.services.claimed_call import is_uncertain
 
             outcome = "uncertain" if is_uncertain(exc) else "failed"
             detail = exc.detail if isinstance(exc, HTTPException) and isinstance(exc.detail, str) else type(exc).__name__
-            await self._audit(
-                session,
-                event=AuditEvent.TOOL_EXECUTED,
-                actor_type=ActorType.AGENT,
-                actor_id=agent.id,
-                organization_id=agent.organization_id,
-                tool=tool.name,
-                result=outcome,
-                payload={**stamp, "reason": detail[:300]},
-            )
-            await session.commit()
+            agent_id = agent.id
+            org_id = agent.organization_id
+            tool_name = tool.name
+            async with error_side_effect(session) as target:
+                await self._audit(
+                    target,
+                    event=AuditEvent.TOOL_EXECUTED,
+                    actor_type=ActorType.AGENT,
+                    actor_id=agent_id,
+                    organization_id=org_id,
+                    tool=tool_name,
+                    result=outcome,
+                    payload={**stamp, "reason": detail[:300]},
+                )
             raise
         raw_response, result = split_reply(raw_response)
         reply = rpc_result(request_id, result)
         # gatewayRunId is the only caller-supplied run id. Link the audit row when that run belongs to this agent.
         run = await session.get(Run, run_id) if run_id else None
-        action = await session.get(Action, action_id) if action_id else None
         await self._audit(
             session,
             event=AuditEvent.TOOL_EXECUTED,
@@ -747,7 +378,7 @@ class GatewayMcp:
             actor_id=agent.id,
             organization_id=agent.organization_id,
             run_id=run.id if run is not None and run.organization_id == agent.organization_id else None,
-            action_id=action.id if action is not None and run is not None and action.run_id == run.id else None,
+            action_id=None,
             tool=tool.name,
             result="completed",
             payload={
@@ -769,14 +400,11 @@ class GatewayMcp:
         *,
         arguments: dict[str, Any],
         run_id: str,
-        action_id: str,
         audit_no: int,
         decision=None,
     ) -> dict[str, Any]:
         """A call that needs approval: answer for the request it belongs to, or open a new one."""
-        action = await session.get(Action, action_id) if action_id else None
-        if not action_id and run_id:
-            action = await self._latest_action(session, agent, tool, run_id)
+        action = await self._latest_action(session, agent, tool, run_id) if run_id else None
         if action is not None:
             reply = await self._answer_for_request(
                 session, agent, tool, request_id, action, arguments=arguments, audit_no=audit_no, decision=decision
@@ -1062,7 +690,12 @@ class GatewayMcp:
                 )
             from app.features.mcp.gateway.services.agent_messages import deny_error
 
-            return deny_error(request_id, reason=fresh.reason, policy_id=fresh.policy_id)
+            return deny_error(
+                request_id,
+                reason=fresh.reason,
+                policy_id=fresh.policy_id,
+                reason_code=fresh.reason_code,
+            )
         try:
             # The same check a vote makes: the policy and approval policy people approved under
             # must still be the ones in force, so a rule tightened since then is not skipped.
@@ -1125,7 +758,7 @@ class GatewayMcp:
         from app.features.execution.approvals.services.claimed_call import NotSent
         from app.features.mcp.oauth.services.mcp_oauth import mcp_oauth
         from app.features.mcp.servers.services.mcp_hosts import organization_hosts
-        from app.features.mcp.servers.services.mcp_remote import McpUnauthorized
+        from app.features.mcp.servers.services.mcp_remote import McpNotSent, McpUnauthorized
 
         server = tool.mcp_server
         endpoint = (server.endpoint if server is not None else "") or tool.mcp_endpoint
@@ -1146,6 +779,10 @@ class GatewayMcp:
         await session.commit()
         try:
             return await call_remote_tool(endpoint, upstream, arguments, secret, extra_hosts=approved)
+        except McpNotSent as exc:
+            if claimed:
+                raise NotSent() from exc
+            raise
         except McpUnauthorized:
             secret = await mcp_oauth.refresh_after_reject(session, server, secret)
             if not secret:
@@ -1153,6 +790,10 @@ class GatewayMcp:
             await session.commit()
             try:
                 return await call_remote_tool(endpoint, upstream, arguments, secret, extra_hosts=approved)
+            except McpNotSent as exc:
+                if claimed:
+                    raise NotSent() from exc
+                raise
             except McpUnauthorized as exc:
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, "MCP server returned HTTP 401") from exc
 

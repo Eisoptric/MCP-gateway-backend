@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
-from fastapi import HTTPException
-from sqlalchemy import event
+from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -48,13 +48,67 @@ if settings.database_url.startswith("sqlite"):
         cursor.close()
 
 
+async def _refresh_expired(session: AsyncSession) -> None:
+    for obj in list(session.identity_map.values()):
+        state = inspect(obj)
+        if not state.persistent or not state.expired_attributes:
+            continue
+        cols = [attr.key for attr in state.mapper.column_attrs if attr.key in state.expired_attributes]
+        if cols:
+            await session.refresh(obj, attribute_names=cols)
+
+
+@asynccontextmanager
+async def error_side_effect(session: AsyncSession) -> AsyncGenerator[AsyncSession, None]:
+    """Discard uncommitted partial business writes on `session`, then commit a terminal security
+    state change (invalidation, lockout, revocation, audit) on the SAME connection before raising
+    HTTPException.
+
+    Using the same session after rollback() avoids opening a second pooled connection, preventing
+    both PostgreSQL row-lock self-deadlocks and connection-pool starvation under burst load.
+    """
+    await session.rollback()
+    await _refresh_expired(session)
+    try:
+        yield session
+        await _refresh_expired(session)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+
+
+@asynccontextmanager
+async def standalone_counter(session: AsyncSession) -> AsyncGenerator[AsyncSession, None]:
+    """Commit a standalone counter/throttle update immediately without holding row locks.
+
+    Reuses `session` directly when it holds no uncommitted ORM state (1 connection), and only
+    falls back to a short-lived side session on an untouched counter/throttle table when `session`
+    already carries pending ORM objects.
+    """
+    if not session.new and not session.dirty and not session.deleted:
+        try:
+            yield session
+            await _refresh_expired(session)
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+        return
+    factory = async_sessionmaker(session.bind, expire_on_commit=False, class_=AsyncSession)
+    async with factory() as side_session:
+        try:
+            yield side_session
+            await side_session.commit()
+        except Exception:
+            await side_session.rollback()
+            raise
+
+
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     async with SessionLocal() as session:
         try:
             yield session
-        except HTTPException:
-            await session.commit()
-            raise
         except Exception:
             await session.rollback()
             raise

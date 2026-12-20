@@ -7,16 +7,18 @@ from types import SimpleNamespace
 import pytest
 
 from app.features.execution.activity.services.zero_access import (
-    content_hash,
-    decrypt_payload,
     dek_proof,
     encrypt_payload,
+    wrap_secret,
+)
+from tests.zero_access_client import (
+    content_hash,
+    decrypt_payload,
     generate_mlkem,
     legacy_recovery_backup,
     open_recovery_backup,
     recovery_backup,
     unwrap_secret,
-    wrap_secret,
 )
 from tests.oauth_access import oauth_access
 from tests.policy_helpers import activate_created
@@ -462,7 +464,7 @@ async def test_member_backup_accepts_client_secret_blob_and_refuses_password_bac
     )
     assert bad.status_code == 400
 
-    from app.features.execution.activity.services.zero_access import password_backup
+    from tests.zero_access_client import password_backup
 
     # The console now wraps member keys in the browser (CLIENT-SECRET), so the server refuses
     # backups it could open itself from the login password.

@@ -37,7 +37,7 @@ from app.features.mcp.oauth.services.mcp_oauth import (
 )
 from app.features.organization.org.services.removal_service import removal_service
 from app.features.credentials.vault.services.secret_vault import reconnect_status
-from app.features.mcp.servers.services.mcp_gateway import mcp_gateway
+from app.features.mcp.servers.services.mcp_gateway import server_connected
 
 router = APIRouter(prefix="/mcp-servers", tags=["mcp-servers"])
 logger = logging.getLogger(__name__)
@@ -46,13 +46,12 @@ logger = logging.getLogger(__name__)
 def serialize_mcp_server(server: McpServer, *, secret_status: str = "ok") -> McpServerRead:  # noqa: S107
     active = [tool for tool in (server.tools or []) if tool.status == "active"]
     tools = sorted(tool.name for tool in active)
-    link = mcp_gateway.link_for(server.id)
     return McpServerRead(
         id=server.id,
         name=server.name,
         endpoint=server.endpoint,
         status=server.status,
-        connected=bool(link and link.connected),
+        connected=server_connected(server),
         has_authorization=bool(server.credential_id),
         secret_status=secret_status,
         gateway="mcp-gateway",
@@ -221,10 +220,6 @@ async def refresh_mcp_server(server_id: str, session: SessionDep, user: CurrentU
 
 @router.delete("/{server_id}", status_code=204)
 async def delete_mcp_server(server_id: str, session: SessionDep, user: CurrentUser, _access: TeamWrite):
-    from app.core.enums import AuditEvent
-    from app.features.execution.activity.services.change_log import record_change
-    from app.models import McpServer
-
     server = await session.get(McpServer, server_id)
     name = server.name if server is not None and server.organization_id == user.organization_id else ""
     await removal_service.delete_mcp_server(session, user, server_id)

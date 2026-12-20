@@ -464,11 +464,10 @@ async def _run(old_key: str, new_key: str, apply: bool, allow_unopened: bool) ->
             print("rolled back: some values did not open with the old key", file=sys.stderr)
             return 1
         if apply:
-            # Secret Manager first. If it fails the database rolls back, and the next run skips
-            # the entries that already moved.
+            # Commit Postgres first so a DB rollback never leaves Secret Manager under the new key.
+            await transaction.commit()
             if store is not None:
                 await asyncio.to_thread(write_store, store, pending)
-            await transaction.commit()
             print("committed")
         else:
             await transaction.rollback()

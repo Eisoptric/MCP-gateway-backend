@@ -4,7 +4,7 @@ import asyncio
 import logging
 import random
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import httpx
 from fastapi import HTTPException, status
@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.ids import new_id, utcnow
+from app.core.ids import as_utc, new_id, utcnow
 from app.features.credentials.vault.services.pq_crypto import KeyUnavailable
 from app.features.credentials.vault.services.secret_vault import get_secret, put_secret
 from app.models import Organization
@@ -76,16 +76,11 @@ def clean_events(events: list[str]) -> list[str]:
     return cleaned
 
 
-def _as_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+_as_utc = as_utc
 
 
 def _iso(value: datetime | None) -> str | None:
-    moment = _as_utc(value)
+    moment = as_utc(value)
     if moment is None:
         return None
     return moment.isoformat()
@@ -148,8 +143,10 @@ async def send_webhook(url: str, body: bytes, headers: dict[str, str]) -> tuple[
 
 
 async def _webhooks_allowed(session: AsyncSession, organization_id: str) -> bool:
+    from app.features.organization.org.services.accounts import suspended
+
     org = await session.get(Organization, organization_id)
-    return org is not None
+    return org is not None and not suspended(org)
 
 
 async def _endpoint(session: AsyncSession, organization_id: str, endpoint_id: str) -> WebhookEndpoint:

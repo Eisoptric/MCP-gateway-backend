@@ -48,7 +48,7 @@ def serialize_org(snap: dict) -> AdminOrgSummary:
     return AdminOrgSummary(**snap)
 
 
-def _platform_payload(event: str, payload):
+def _platform_payload(payload):
     """What a platform admin may see of a tenant's audit payload: never sealed content."""
     return admin_audit_payload(payload)
 
@@ -63,7 +63,7 @@ def serialize_event(item: AuditLog) -> AdminEventRead:
         organization_id=item.organization_id,
         organization_name=org.name if org is not None else None,
         result=item.result,
-        payload=_platform_payload(item.event, item.payload),
+        payload=_platform_payload(item.payload),
         created_at=item.created_at,
     )
 
@@ -129,7 +129,7 @@ async def onboard_org(body: AdminOrgOnboardRequest, session: SessionDep, admin: 
         **snap,
         members=[serialize_member(employee)],
         agents=[],
-        health=AdminHealthCheck(**await admin_service.org_health(session, org)),
+        health=AdminHealthCheck(**await admin_service.org_health(session, org, summary=snap)),
         mcp_servers=[],
     )
 
@@ -148,7 +148,7 @@ async def get_org(organization_id: str, session: SessionDep, _admin: PlatformAdm
         members=[serialize_member(item) for item in members],
         users=[serialize_admin_user(user, security.get(user.id)) for user in users],
         agents=[serialize_agent(item) for item in agents],
-        health=AdminHealthCheck(**await admin_service.org_health(session, org)),
+        health=AdminHealthCheck(**await admin_service.org_health(session, org, summary=snap)),
         mcp_servers=[serialize_mcp_server(item) for item in servers],
         policies=[AdminPolicySummary(**item) for item in await admin_service.org_policies(session, org.id)],
         tool_set_count=await admin_service.org_tool_set_count(session, org.id),

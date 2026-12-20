@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 # Request size limits. String limits match the database columns they are stored in, so an
 # oversized value is a 422 here instead of a 500 from the database. Free text stored in Text
@@ -309,44 +308,6 @@ class PolicyOptimize(BaseModel):
     instructions: str = Field(default="", max_length=PROMPT_LEN)
 
 
-class RunCreate(BaseModel):
-    agent_id: str = Field(max_length=ID_LEN)
-    input: str = Field(max_length=PROMPT_LEN)
-
-
-class ActionRead(ORMModel):
-    id: str
-    run_id: str
-    tool: str
-    arguments: dict[str, Any]
-    policy_decision: str | None
-    policy_id: str | None = None
-    policy_rule_id: str | None = None
-    policy_version: int | None = None
-    policy_reason: str | None = None
-    status: str
-    result: dict[str, Any] | None = None
-
-    @field_validator("result", mode="before")
-    @classmethod
-    def _hide_sealed_result(cls, value: Any) -> Any:
-        # A gateway result is kept sealed for replays only. The console reads results from the audit log.
-        if isinstance(value, dict) and isinstance(value.get("sealed"), str):
-            return {"sealed": True}
-        return value
-
-
-class RunRead(ORMModel):
-    id: str
-    agent_id: str
-    input: str
-    status: str
-    approval_id: str | None = None
-    actions: list[ActionRead] = Field(default_factory=list)
-    created_at: datetime
-    updated_at: datetime
-
-
 class ApprovalRequirementProgress(BaseModel):
     group_id: str
     group_name: str = ""
@@ -359,7 +320,6 @@ class ApprovalRead(ORMModel):
     run_id: str
     action_id: str
     status: str
-    requested_amount: Decimal | float | None = None
     resolved_by: str | None = None
     created_at: datetime
     resolved_at: datetime | None = None
@@ -413,7 +373,6 @@ class UserRead(ORMModel):
     status: str
     is_platform_admin: bool = False
     organization: OrganizationRead
-    enterprise: OrganizationRead
     employee: EmployeeRead | None = None
     agents: list[AgentRead] = Field(default_factory=list)
     mcp_servers: list[McpServerRead] = Field(default_factory=list)

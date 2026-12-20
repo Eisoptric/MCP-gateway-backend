@@ -2,10 +2,7 @@ from app.features.execution.activity.services.content_seal import (
     open_json,
     plain_arguments,
     policy_fields,
-    public_payload,
-    seal_arguments,
     seal_json,
-    seal_payload,
 )
 from tests.oauth_access import oauth_access
 
@@ -17,31 +14,14 @@ class _Rule:
         self.condition = "amount > 1000"
 
 
-def test_only_policy_fields_stay_visible():
-    sealed = seal_payload(
-        "org_test",
-        {
-            "arguments": {"amount": 5800, "note": "private body"},
-            "raw_request": {"method": "tools/call"},
-            "policy_fields": policy_fields(_Rule()),
-            "reason": "Amount exceeds $1,000",
-            "source": "gateway_mcp",
-        },
-    )
-    assert sealed is not None
-    assert "raw_request" not in sealed
-    assert sealed["shown"] == {"amount": 5800}
-    assert isinstance(sealed["sealed"], str)
-    visible = public_payload(sealed)
-    assert visible is not None
-    assert visible["sealed"] is True
-    assert visible["arguments"] == {"amount": 5800}
-    assert "note" not in str(visible)
-    opened = open_json("org_test", sealed["sealed"])
-    assert opened["arguments"]["note"] == "private body"
-    stored = seal_arguments("org_test", {"amount": 5800, "note": "private body"})
-    assert plain_arguments("org_test", stored)["note"] == "private body"
-    assert seal_json("org_other", {"amount": 1}) != sealed["sealed"]
+def test_seal_and_open_json_are_tenant_scoped():
+    assert policy_fields(_Rule()) == ["amount"]
+    token = seal_json("org_test", {"amount": 5800, "note": "private body"})
+    assert isinstance(token, str) and token.startswith("s2.")
+    opened = open_json("org_test", token)
+    assert opened["note"] == "private body"
+    assert plain_arguments("org_test", {"sealed": token})["note"] == "private body"
+    assert seal_json("org_other", {"amount": 1}) != token
 
 
 async def test_activity_and_admin_do_not_return_sealed_tool_content(client, monkeypatch):

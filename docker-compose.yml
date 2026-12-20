@@ -1,6 +1,5 @@
-# Local development only. Passwords come from .env (see .env.example); the
-# database and Redis listen on 127.0.0.1 only, so nothing else on the network
-# can reach them.
+# Local development only. The password comes from .env (see .env.example); the
+# database listens on 127.0.0.1 only, so nothing else on the network can reach it.
 name: gateway
 
 services:
@@ -20,20 +19,6 @@ services:
       timeout: 5s
       retries: 20
 
-  redis:
-    image: redis:7-alpine
-    environment:
-      # redis-cli reads REDISCLI_AUTH, so the health check authenticates too.
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
-    command: ["sh", "-c", 'exec redis-server --requirepass "$$REDISCLI_AUTH"']
-    ports:
-      - "127.0.0.1:6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      timeout: 5s
-      retries: 20
-
   api:
     build: .
     ports:
@@ -42,11 +27,8 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql+asyncpg://gateway:${POSTGRES_PASSWORD}@postgres:5432/gateway
-      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     command: ["--reload"]
     volumes:
