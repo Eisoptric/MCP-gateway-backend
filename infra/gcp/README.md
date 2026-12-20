@@ -183,7 +183,8 @@ Shared by all three repos:
 | `GAR_LOCATION` | variable | all |
 | `GAR_REPOSITORY` | variable | all (default `gateway`) |
 | `RUNTIME_SERVICE_ACCOUNT` | variable | all (unset: each service keeps its current identity) |
-| `MAX_INSTANCES` | variable | all (default `10`) |
+| `MAX_INSTANCES` | variable | all (default `2`, sized for `db-f1-micro`) |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | variable | all (default `3` / `2`) |
 
 Backend only:
 
