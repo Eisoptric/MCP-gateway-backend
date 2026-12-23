@@ -292,6 +292,10 @@ Stopping keeps every setting and all data: Cloud Run services are scaled to zero
 and the uptime alerts are paused, and Cloud SQL is stopped. A stopped Cloud SQL instance is still
 billed for its storage and backups.
 
+The commands use the default names. If you set `BACKEND_CLOUD_RUN_SERVICE`,
+`FRONTEND_CLOUD_RUN_SERVICE`, `OPS_CLOUD_RUN_SERVICE` or `CLOUD_SQL_INSTANCE` to something else, use
+your names in both blocks.
+
 ```bash
 P=your-gcp-project; R=asia-east1
 
