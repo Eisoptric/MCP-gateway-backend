@@ -2,9 +2,9 @@
 
 # MCP Gateway Backend
 
-**The API behind MCP Gateway, the hosted gateway that decides what AI agents may do.**
+**The API of MCP Gateway, a gateway you host yourself that decides what AI agents may do.**
 
-Agents call one MCP endpoint. Eisoptric shows each agent only its tool set, checks every call against policy, holds the sensitive ones for a person to approve, forwards the rest to the real MCP server with a sealed credential, and records each step.
+Agents call one MCP endpoint. The gateway shows each agent only its tool set, checks every call against policy, holds the sensitive ones for a person to approve, forwards the rest to the real MCP server with a sealed credential, and records each step.
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12-3776AB.svg?logo=python&logoColor=white)
@@ -17,26 +17,29 @@ Agents call one MCP endpoint. Eisoptric shows each agent only its tool set, chec
 
 ---
 
+> [!NOTE]
+> **There is no hosted service any more.** Eisoptric stopped its hosted MCP Gateway (`console.eisoptric.com` and `api.eisoptric.com`) in December 2026. The code stays open under Apache 2.0. To use it, run your own: start with [Quick start](#quick-start), then [Running it on your own server](#running-it-on-your-own-server).
+
 ## What it is
 
-MCP Gateway sits between AI agents and the MCP servers they use. An agent connects to Eisoptric instead of to each server, signs in with OAuth, and sees only the tools its organization put in its tool set. Every call is evaluated before anything reaches the upstream server.
+MCP Gateway sits between AI agents and the MCP servers they use. An agent connects to the gateway instead of to each server, signs in with OAuth, and sees only the tools its organization put in its tool set. Every call is evaluated before anything reaches the upstream server.
 
-This repository is the API: a FastAPI app on Cloud Run with Postgres. The console at [console.eisoptric.com](https://console.eisoptric.com) is a separate repository ([MCP-gateway-frontend](https://github.com/eisoptric/MCP-gateway-frontend)), and [eisoptric.com](https://eisoptric.com) describes the product. Workbench, the desktop agent, can be pointed at MCP Gateway like any other MCP client.
+This repository is the API: a FastAPI app with Postgres, run with Docker or on Cloud Run. The web console, where people sign up, write policies and approve calls, is a separate repository ([MCP-gateway-frontend](https://github.com/eisoptric/MCP-gateway-frontend)), and so is the operator console ([MCP-gateway-ops](https://github.com/eisoptric/MCP-gateway-ops)). [eisoptric.com](https://eisoptric.com) describes the product. Workbench, the desktop agent, can be pointed at MCP Gateway like any other MCP client.
 
 - **One endpoint per organization.** `POST /mcp` speaks MCP over HTTP (`initialize`, `tools/list`, `tools/call`). Each OAuth client that connects becomes an agent of the signed-in member.
 - **Default deny.** A tool that has rules but no matching rule is denied. A tool no policy has a rule for follows the agent's tool set: approval if the item is marked for approval, otherwise allowed. Anything else is denied.
 - **Approvals bound to the exact call.** An approval covers one set of arguments under one policy version. If either changes, the approval is invalidated.
 - **Sealed credentials and content.** Upstream credentials are encrypted with per-tenant keys derived from Cloud KMS. Audit content is encrypted to keys the organization holds.
 
-The control plane starts **empty**. Bootstrap creates a platform admin only: no demo agents, tools, MCP servers, policies or credentials.
+The control plane starts **empty**. The first start creates one default organization and nothing else: no users, agents, tools, MCP servers, policies or credentials. The first platform admin [signs up by email](#sign-up-as-the-platform-admin).
 
 ## Features
 
 | | |
 |---|---|
 | **MCP gateway** | `POST /mcp` for JSON-RPC and `GET /mcp` for server-sent notifications, with `Mcp-Session-Id` sessions issued by the server. OAuth 2.1 with PKCE (`S256`) and dynamic client registration, scope `eisoptric.mcp`, discovered through `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`. |
-| **Agents** | One agent per connected OAuth client and member (at most 25 per member, 5 per client), or created through `/agents`. Each agent has one tool set. |
-| **MCP servers** | Connect an upstream server by HTTPS URL on a host Eisoptric or the organization's admins approved, with a static authorization header or OAuth (discovery, dynamic registration, token refresh). Its tools are discovered on connect and on refresh. |
+| **Agents** | One agent per connected OAuth client and member (at most 25 per member, 5 per client). An agent exists only once a client has connected; `/agents` lists, edits and removes them. Each agent has one tool set. |
+| **MCP servers** | Connect an upstream server by HTTPS URL on a host in the built-in list or one the organization's admins approved, with a static authorization header or OAuth (discovery, dynamic registration, token refresh). Its tools are discovered on connect and on refresh. |
 | **Tool sets** | Named groups of discovered tools. A tool set item can be marked to always require approval. |
 | **Policies** | Per-tool rules on argument values (`gt`, `gte`, `lt`, `lte`, `eq`, `ne`) with an `allow`, `approval` or `deny` decision. Validate, simulate and activate; optionally draft rules with a model you configure. |
 | **Approvals** | Approval policies with a required count, group requirements, a self-approval switch, and expiry windows. Votes are recorded per member; the call runs at most once. |
@@ -52,8 +55,8 @@ The control plane starts **empty**. Bootstrap creates a platform admin only: no 
 ```mermaid
 flowchart LR
   C["MCP client<br/><sub>an agent</sub>"] -- "OAuth bearer · /mcp" --> G
-  F["Console<br/><sub>console.eisoptric.com</sub>"] -- "session token" --> API
-  subgraph API["MCP Gateway Backend · FastAPI on Cloud Run"]
+  F["Console<br/><sub>MCP-gateway-frontend</sub>"] -- "session token" --> API
+  subgraph API["MCP Gateway Backend · FastAPI"]
     G["MCP Gateway"] --> P["Policy engine"]
     P --> A["Approvals"]
     A --> E["Executor"]
@@ -71,7 +74,7 @@ flowchart LR
 
 | Step | What happens | Code |
 |---|---|---|
-| **Run** | A `tools/call` opens a run and an action. An agent resubmitting an approved call sets `gatewayRunId`, which every exposed tool schema carries, to the run id from the `approval_required` error. | `features/mcp/gateway`, `features/execution/runs` |
+| **Run** | A `tools/call` opens a run and an action. An agent resubmitting an approved call sets `gatewayRunId`, which every exposed tool schema carries, to the run id from the `approval_pending` error (`-32001`). | `features/mcp/gateway`, `features/execution/runs` |
 | **Agent** | The bearer token resolves to a member and an OAuth client, and the client to an agent the member owns. | `features/identity/oauth`, `features/agent` |
 | **Tool** | Only active tools in the agent's tool set are listed or callable. Anything else is refused. | `features/tooling` |
 | **Policy** | Every active policy that applies to the agent gives an opinion on the tool and its arguments. The most restrictive one wins. | `features/policy` |
@@ -111,23 +114,64 @@ app/
 
 ## Quick start
 
-This repo is the API. The console and the admin dashboard are separate repositories.
+This runs the API and Postgres on your own computer. You also need the console, which is a [separate repository](https://github.com/eisoptric/MCP-gateway-frontend).
 
 ### Requirements
 
 - Docker with Compose, for Postgres 16 and the API.
-- A Cloud KMS HMAC key and Google credentials that may sign with it. On startup the API derives tenant keys through KMS (`GATEWAY_KMS_KEY`) and stops if it cannot. Only the test suite runs without it, with a fixed local key.
+- A Google Cloud project with a Cloud KMS HMAC key, and Google credentials that may sign with it. On startup the API derives tenant keys through KMS (`GATEWAY_KMS_KEY`) and stops if it cannot. There is no local substitute: only the test suite runs without KMS, with a fixed key.
+- A [Resend](https://resend.com) API key and a sender address on a domain verified there. Sign-up, invites and password resets send their codes by email, and nothing prints a code to the log.
+
+### Create the KMS key
+
+```bash
+PROJECT_ID=your-gcp-project
+REGION=asia-east1
+
+gcloud services enable cloudkms.googleapis.com --project "$PROJECT_ID"
+gcloud kms keyrings create gateway --location "$REGION" --project "$PROJECT_ID"
+gcloud kms keys create kem-root --keyring gateway --location "$REGION" --project "$PROJECT_ID" \
+  --purpose mac --default-algorithm hmac-sha256
+
+# Credentials the API container will use, and the right to sign with the key.
+gcloud kms keys add-iam-policy-binding kem-root --keyring gateway --location "$REGION" --project "$PROJECT_ID" \
+  --member user:you@example.com --role roles/cloudkms.signerVerifier
+gcloud auth application-default login
+```
+
+`GATEWAY_KMS_KEY` is then `projects/your-gcp-project/locations/asia-east1/keyRings/gateway/cryptoKeys/kem-root/cryptoKeyVersions/1`. Keep this key: without it, nothing sealed in the database can be opened again.
+
+Compose does not pass Google credentials to the container. Mount them with a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+```yaml
+services:
+  api:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp.json
+    volumes:
+      - ~/.config/gcloud/application_default_credentials.json:/run/secrets/gcp.json:ro
+```
+
+The container runs as uid 10001, so on Linux that file must be readable by it. A service account key file works the same way.
 
 ### Run
 
 ```bash
 cp .env.example .env
-# Fill in POSTGRES_PASSWORD (for example `openssl rand -hex 16`),
-# SEED_USER_EMAIL, RESEND_API_KEY and RESEND_FROM, and add GATEWAY_KMS_KEY.
-docker compose up --build
 ```
 
-Set `SEED_USER_EMAIL` in `.env`, then sign up at that address in the console. The emailed code proves the address, and the account becomes the platform admin if the platform has none yet. Sign-up sends the code through Resend, so `RESEND_API_KEY` and `RESEND_FROM` must be set. No admin password is ever configured. Compose refuses to start until `POSTGRES_PASSWORD` is set.
+Fill in `.env`:
+
+| Variable | Value |
+|---|---|
+| `POSTGRES_PASSWORD` | for example the output of `openssl rand -hex 16`. Compose refuses to start without it. |
+| `SEED_USER_EMAIL` | the address you will sign up with |
+| `GATEWAY_KMS_KEY` | the key version name from above (not in `.env.example`, add it) |
+| `RESEND_API_KEY`, `RESEND_FROM` | from Resend (not in `.env.example`, add them) |
+
+```bash
+docker compose up --build
+```
 
 - API: http://localhost:8000
 - Docs: http://localhost:8000/docs (closed on Cloud Run, or anywhere with `EXPOSE_API_DOCS=false`)
@@ -136,15 +180,76 @@ Set `SEED_USER_EMAIL` in `.env`, then sign up at that address in the console. Th
 
 Postgres listens on 127.0.0.1 only. The API container runs as an unprivileged user (uid 10001), mounts the working tree and reloads on change. It applies migrations on start, unless `RUN_MIGRATIONS=false`.
 
-## Auth and API
+### Sign up as the platform admin
+
+Start the console against this API, in another terminal:
 
 ```bash
+git clone https://github.com/eisoptric/MCP-gateway-frontend.git
+cd MCP-gateway-frontend
+npm ci
+API_URL=http://localhost:8000 NEXT_PUBLIC_WS_URL=http://localhost:8000 npm run dev
+```
+
+Open http://localhost:3000/register and sign up at `SEED_USER_EMAIL`. The emailed code proves the address, and the account becomes the platform admin if the platform has none yet. No admin password is ever configured.
+
+The console then asks for a passkey or an authenticator app. Choose the authenticator app on `localhost`: when an agent signs in, the passkey step needs a console on `https://` (see [Self-hosting](#self-hosting)).
+
+### Running it on your own server
+
+`docker-compose.yml` is for development: it mounts the source and reloads on change. On a server, build the image and run it behind a reverse proxy that terminates TLS. Agents and OAuth providers need an `https://` address they can reach.
+
+```bash
+docker build -t mcp-gateway-backend .
+docker run -d -p 127.0.0.1:8000:8000 --env-file prod.env \
+  -v /path/to/gcp.json:/run/secrets/gcp.json:ro mcp-gateway-backend
+```
+
+`prod.env` needs these, with your own addresses:
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | `postgresql+asyncpg://USER:PASSWORD@HOST:5432/DATABASE` |
+| `GATEWAY_KMS_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` | the key version, and `/run/secrets/gcp.json` |
+| `RESEND_API_KEY`, `RESEND_FROM`, `SEED_USER_EMAIL` | as in the quick start |
+| `PUBLIC_WS_URL` | the API's public origin, for example `https://api.example.com` |
+| `CORS_ORIGINS` | your consoles, the customer console first: `https://console.example.com,https://ops.example.com`. Links in emails use the first one. |
+| `WEBAUTHN_RP_ID` | the parent domain, for example `example.com`, if one passkey should work on both consoles |
+| `EXPOSE_API_DOCS` | `false` |
+
+The proxy must set `X-Forwarded-Proto: https`, which is what makes the session cookie `Secure`, and add the client's address to `X-Forwarded-For`, which the rate limits use. It must also pass server-sent events on `GET /mcp` through without buffering. One container runs the worker itself (`GATEWAY_EMBED_WORKER`), so no scheduler is needed.
+
+To let people connect GitHub's or Google's MCP servers, register your own OAuth apps with the callback `${PUBLIC_WS_URL}/mcp-servers/oauth/callback` and set `GATEWAY_GITHUB_OAUTH_CLIENT_ID` / `_SECRET` and `GATEWAY_GOOGLE_OAUTH_CLIENT_ID` / `_SECRET`.
+
+For Cloud Run and Cloud SQL, see [Deploy](#deploy).
+
+## Auth and API
+
+The console and the agent sign-in page hash the password in the browser and send only a login verifier (`v2.` and 64 hex digits), so `/auth/login` answers `401` to the plain password of an account made there. For scripts, compute the same verifier. This runs in the API container, which has the libraries, and expects `SEED_USER_EMAIL` and `YOUR_PASSWORD` in your shell:
+
+```bash
+VERIFIER=$(docker compose exec -T api python - "$SEED_USER_EMAIL" "$YOUR_PASSWORD" <<'PY'
+import sys
+from hashlib import sha256
+from argon2.low_level import Type, hash_secret_raw
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+email, password = sys.argv[1].strip().lower(), sys.argv[2]
+salt = sha256(b"eisoptric-argon2-salt-v1\n" + email.encode()).digest()
+master = hash_secret_raw(password.encode(), salt, 2, 19456, 1, 64, Type.ID)
+print("v2." + HKDF(SHA256(), 32, bytes(32), b"eisoptric-login-v2").derive(master).hex())
+PY
+)
+
 TOKEN=$(curl -s -X POST localhost:8000/auth/login \
   -H "Content-Type: application/json" \
-  -d "{\"email\":\"$SEED_USER_EMAIL\",\"password\":\"$YOUR_PASSWORD\"}" | python -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+  -d "{\"email\":\"$SEED_USER_EMAIL\",\"password\":\"$VERIFIER\"}" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
 
 curl -s localhost:8000/auth/me -H "Authorization: Bearer $TOKEN"
 ```
+
+This prints a token only while the account has no second factor. After that, finish the sign-in as described below.
 
 The API accepts the session token as `Authorization: Bearer` or as the `eisoptric_session` cookie the console uses. `/auth/login` is limited to 20 attempts per address and 10 per account in 10 minutes.
 
@@ -158,9 +263,9 @@ curl -s -X POST localhost:8000/auth/totp/confirm \
   -d '{"code":"123456"}'
 ```
 
-From then on `/auth/login` returns `mfa_required` with a `challenge` and `methods`. When `methods` contains `totp`, finish with `POST /auth/login/totp` and `{"challenge": …, "code": …}`. The other methods are `email` (a code sent through Resend, `POST /auth/login/email`) and `passkey` (`POST /auth/login/passkey/options`, then `POST /auth/login/passkey`). For an admin who holds a passkey, `POST /auth/login/email` does not finish the sign-in: it answers `mfa_required` again with the same `challenge` and the methods still required.
+From then on (and for any account with a second factor) `/auth/login` returns `mfa_required` with a `challenge` and `methods`. When `methods` contains `totp`, finish with `POST /auth/login/totp` and `{"challenge": …, "code": …}`. The other methods are `email` (a code sent through Resend, `POST /auth/login/email`) and `passkey` (`POST /auth/login/passkey/options`, then `POST /auth/login/passkey`). For an admin who holds a passkey, `POST /auth/login/email` does not finish the sign-in: it answers `mfa_required` again with the same `challenge` and the methods still required.
 
-The agent sign-in page (`/oauth/authorize`) accepts the same factors. A passkey is bound to the console's origin, so that page links to the console's `/connect-passkey`, which asks for the passkey and posts the answer to `POST /oauth/login/passkey`.
+The agent sign-in page (`/oauth/authorize`) accepts the same factors. A passkey is bound to the console's origin, so that page links to `/connect-passkey` on the first `https://` origin in `CORS_ORIGINS`, which asks for the passkey and posts the answer to `POST /oauth/login/passkey`.
 
 Other account routes: self sign-up with an emailed code (`/auth/register/code`, `/auth/register`), `/auth/forgot-password` and `/auth/reset-password`, `/auth/passkeys`, `/auth/reauth`, and `PATCH /auth/password`.
 
@@ -187,13 +292,13 @@ curl -s -X POST localhost:8000/org/invites \
   -d '{"email":"ops@example.com","name":"Ops","role":"operator"}'
 ```
 
-The invite link is emailed to the invitee, which needs `RESEND_API_KEY` and `RESEND_FROM`; without them the invite answers 503. The response includes the one-time `token` only in local development (`IN_PROCESS_RUNTIME=true` without `K_SERVICE`). The member sets a password with `POST /auth/accept-invite`. Only organizations of kind `organization` can invite; personal accounts cannot. An organization must keep at least one admin (`team.write`).
+The invite link is emailed to the invitee, which needs `RESEND_API_KEY` and `RESEND_FROM`; without them the invite answers 503. The response includes the one-time `token` only in local development (`IN_PROCESS_RUNTIME=true` without `K_SERVICE`). The member sets a password with `POST /auth/accept-invite`. Only organizations of kind `organization` can invite; personal accounts cannot (`403`). Choose a team account when you sign up in the console, or send `organization` with `/auth/register`. An organization must keep at least one admin (`team.write`).
 
 An invite, and `PATCH /org/members/{employee_id}`, can also limit a member to chosen agents and MCP servers. Groups (`/org/groups`) collect members for approval requirements.
 
 ### Platform admin
 
-The bootstrap user is a platform admin (`is_platform_admin`). The Admin Dashboard uses these endpoints to onboard tenants and inspect the fleet:
+The account that signed up at `SEED_USER_EMAIL` is the platform admin (`is_platform_admin`). The operator console ([MCP-gateway-ops](https://github.com/eisoptric/MCP-gateway-ops)) uses these endpoints to onboard tenants and inspect the fleet:
 
 ```bash
 curl -s localhost:8000/admin/stats -H "Authorization: Bearer $TOKEN"
@@ -201,11 +306,11 @@ curl -s localhost:8000/admin/orgs -H "Authorization: Bearer $TOKEN"
 curl -s -X POST localhost:8000/admin/orgs \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Acme","admin_email":"admin@acme.test","admin_name":"Acme Admin","admin_password":"password1"}'
+  -d '{"name":"Acme","kind":"organization","admin_email":"admin@example.com","admin_name":"Acme Admin"}'
 curl -s localhost:8000/admin/users -H "Authorization: Bearer $TOKEN"
 ```
 
-`admin_password` is used only in local development and tests; in production the new admin is emailed a code to choose a password. Onboarding also creates the organization's default policy. Admin audit views (`/admin/audit`) never include tool arguments or upstream bodies.
+The new admin is emailed a code to choose a password, so this needs Resend too. Without `kind` the account is a personal one, which cannot add members. `admin_password` is read only with `IN_PROCESS_RUNTIME=true` (tests). Onboarding also creates the organization's default policy. Admin audit views (`/admin/audit`) never include tool arguments or upstream bodies.
 
 ## MCP gateway and connectors
 
@@ -223,9 +328,9 @@ curl -s -X POST localhost:8000/mcp-servers \
   -d '{"name":"Context7","endpoint":"https://mcp.context7.com/mcp"}'
 ```
 
-Connecting, refreshing and removing a server needs `team.write`. The endpoint must be HTTPS on port 443 with no credentials in the URL, on an approved host, and every address it resolves to must be public. A host is approved when it is in `ALLOWED_MCP_HOSTS` (`app/features/mcp/servers/services/mcp_endpoint.py`), which covers the marketplace for every organization, or when the organization's admins approved it. A server that asks for OAuth is connected with `POST /mcp-servers/oauth/start`: Eisoptric discovers its authorization server, registers a client when it can, and finishes at `${PUBLIC_WS_URL}/mcp-servers/oauth/callback`. GitHub (`api.githubcopilot.com`) and Google (`*.googleapis.com`) use preset OAuth apps from `GATEWAY_GITHUB_OAUTH_CLIENT_ID` / `_SECRET` and `GATEWAY_GOOGLE_OAUTH_CLIENT_ID` / `_SECRET`. Every URL the server's metadata points to gets the same HTTPS and public-address checks. Tokens are refreshed when they expire or the server rejects them.
+Connecting, refreshing and removing a server needs `team.write`. The endpoint must be HTTPS on port 443 with no credentials in the URL, on an approved host, and every address it resolves to must be public. A host is approved when it is in `ALLOWED_MCP_HOSTS` (`app/features/mcp/servers/services/mcp_endpoint.py`), which covers the marketplace for every organization, or when the organization's admins approved it. A server that asks for OAuth is connected with `POST /mcp-servers/oauth/start`: the gateway discovers its authorization server, registers a client when it can, and finishes at `${PUBLIC_WS_URL}/mcp-servers/oauth/callback`. GitHub (`api.githubcopilot.com`) and Google (`*.googleapis.com`) use OAuth apps you register yourself, from `GATEWAY_GITHUB_OAUTH_CLIENT_ID` / `_SECRET` and `GATEWAY_GOOGLE_OAUTH_CLIENT_ID` / `_SECRET`. Every URL the server's metadata points to gets the same HTTPS and public-address checks. Tokens are refreshed when they expire or the server rejects them.
 
-Admins (`team.write`) manage their organization's hosts at `/mcp-servers/allowed-hosts`. `GET` lists them, with how many connections use each, and also returns Eisoptric's own list (`team.read` is enough). `POST {"host": "mcp.example.com"}` takes a bare host or an HTTPS URL. It needs a sign-in from the last 10 minutes and refuses IP addresses, wildcards, internal names (`localhost`, `.internal`, `.local` and the like) and names that resolve to a non-public address. An organization can approve up to 50 hosts. `DELETE /mcp-servers/allowed-hosts/{id}` removes one. Every check reads the organization's list again, so a removed host stops connects, refreshes and tool calls at once. Adding and removing a host are recorded in the change log (`mcp_host_added`, `mcp_host_removed`).
+Admins (`team.write`) manage their organization's hosts at `/mcp-servers/allowed-hosts`. `GET` lists them, with how many connections use each, and also returns the built-in list (`team.read` is enough). `POST {"host": "mcp.example.com"}` takes a bare host or an HTTPS URL. It needs a sign-in from the last 10 minutes and refuses IP addresses, wildcards, internal names (`localhost`, `.internal`, `.local` and the like) and names that resolve to a non-public address. An organization can approve up to 50 hosts. `DELETE /mcp-servers/allowed-hosts/{id}` removes one. Every check reads the organization's list again, so a removed host stops connects, refreshes and tool calls at once. Adding and removing a host are recorded in the change log (`mcp_host_added`, `mcp_host_removed`).
 
 Discovered tools appear under `/tools`. Group them with `/tool-sets` and assign a tool set to each agent.
 
@@ -262,11 +367,11 @@ Reviewers use `GET /approvals` and `POST /approvals/{id}/approve`, `/reject` or 
 
 ## Billing
 
-Eisoptric is free, with no plans or billing routes. Every account has every feature; personal accounts and team organizations differ only in whether they have members, invites and groups.
+There are no plans, prices or billing routes. Every account has every feature; personal accounts and team organizations differ only in whether they have members, invites and groups.
 
 Agent wallets and x402 payments were removed earlier (migration `039_drop_wallets_x402`), and the unused plan, subscription and placeholder payment routes were retired in `068_retire_plans_and_saturn`.
 
-Donations go through [GitHub Sponsors](https://github.com/sponsors/eisoptric).
+If the project helps you, you can support it through [GitHub Sponsors](https://github.com/sponsors/eisoptric).
 
 ## Configuration
 
@@ -286,18 +391,18 @@ Settings come from the environment (or `.env`); see `.env.example`. App settings
 | `SEED_USER_EMAIL` | empty | An email sign-up at this address becomes the first platform admin, only while the platform has none. Empty: no one is promoted. |
 | `SKIP_DB_BOOTSTRAP` | `false` | `true` skips seeding and the startup database work |
 | `SESSION_TTL_DAYS` | `7` | Session lifetime; a session also ends after 24 hours without a request |
-| `WEBAUTHN_RP_ID` | empty (`eisoptric.com` on Cloud Run) | Passkey relying party. Empty: each trusted origin's own host, so a passkey works only where it was added. A parent domain lets one passkey work on every trusted origin under it (the console and ops). Changing it invalidates existing passkeys. |
-| `CORS_ORIGINS` | `http://localhost:3000,http://localhost:3001,https://console.eisoptric.com,https://ops.eisoptric.com` | Allowed browser origins, also trusted for cookie requests and passkeys |
+| `WEBAUTHN_RP_ID` | empty (the deploy workflow sets `eisoptric.com`) | Passkey relying party. Empty: each trusted origin's own host, so a passkey works only where it was added. A parent domain lets one passkey work on every trusted origin under it (the console and ops). Changing it invalidates existing passkeys. |
+| `CORS_ORIGINS` | `http://localhost:3000,http://localhost:3001,https://console.eisoptric.com,https://ops.eisoptric.com` | Allowed browser origins, also trusted for cookie requests and passkeys. Set it to your own consoles. The first `https://` origin is also where links in emails and the passkey step of an agent's sign-in go; with none, they go to `https://console.eisoptric.com`, which is closed. |
 | `IN_PROCESS_RUNTIME` | `false` | Local development and tests only: executes runs in process, keeps rate limits and MCP sessions in memory, returns invite tokens |
 | `POLICY_DEFAULT_DENY` | `true` | Deny a call when no policy applies |
 | `GATEWAY_EMBED_WORKER` | `true` | Run the approval-expiry and webhook worker in the API process |
 | `GATEWAY_WORKER_TICK` | `false` | Serve `POST /internal/worker/tick`, which runs the worker once, for a scheduler to call (Cloud Run sets it on `gateway-worker` only) |
 | `GATEWAY_SECRET_PROJECT` | empty | Google Cloud project for Secret Manager; empty keeps sealed secrets in the database |
 | `RESEND_API_KEY` / `RESEND_FROM` | empty | Email delivery for invites, codes and notices |
-| `POLICY_LLM_MODEL` / `ANTHROPIC_ORGANIZATION_ID` / `ANTHROPIC_FEDERATION_RULE_ID` / `ANTHROPIC_SERVICE_ACCOUNT_ID` / `ANTHROPIC_WORKSPACE_ID` / `ANTHROPIC_AUDIENCE` | empty (`ANTHROPIC_AUDIENCE` defaults to `https://api.anthropic.com`) | Claude model and Anthropic Workload Identity Federation settings for drafted policy rules (exchanges Cloud Run OIDC identity tokens at `/v1/oauth/token`, no API key) |
+| `POLICY_LLM_MODEL` / `ANTHROPIC_ORGANIZATION_ID` / `ANTHROPIC_FEDERATION_RULE_ID` / `ANTHROPIC_SERVICE_ACCOUNT_ID` / `ANTHROPIC_WORKSPACE_ID` / `ANTHROPIC_AUDIENCE` | empty (`ANTHROPIC_AUDIENCE` defaults to `https://api.anthropic.com`) | Claude model and Anthropic Workload Identity Federation settings for drafted policy rules (exchanges an OIDC identity token at `/v1/oauth/token`, no API key). The token comes from the metadata server on Cloud Run, elsewhere from `ANTHROPIC_IDENTITY_TOKEN_FILE` or `ANTHROPIC_IDENTITY_TOKEN` |
 | `LEGACY_PASSWORD_UNTIL` | empty | ISO date until which legacy (pre-argon2) passwords still work. Empty means they never do. While it is in the future, every failed sign-in also sends the legacy proofs, the raw password included, so set it only for a deployment that still has accounts from before 2026-10-16 |
 
-Read directly from the process environment:
+Addresses, keys and deployment, from the same file. The process environment wins over `.env`:
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -313,13 +418,14 @@ Read directly from the process environment:
 | `GATEWAY_REQUIRE_BOUND_SECRETS` | unset | `true` refuses vault values sealed before they were bound to their entry (`pq2.`); set it after a reseal |
 | `ORIGIN_AUTH_HEADER` | `X-Eisoptric-Origin-Auth` | Header that carries it |
 | `EXPOSE_API_DOCS` | `true` | `false` closes `/docs`, `/redoc` and `/openapi.json`; always closed on Cloud Run |
+| `GOOGLE_CLOUD_PROJECT` | unset | Project name for the Cloud Trace id in the JSON log |
 | `K_SERVICE` | set by Cloud Run | Marks production: docs closed, origin auth and `PUBLIC_WS_URL` required, cookies always `Secure`, no invite tokens in responses |
 
 The container also reads:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RUN_MIGRATIONS` | `true` | `false` skips `alembic upgrade head` on container start (production runs it in a Cloud Run Job instead) |
+| `RUN_MIGRATIONS` | `true` | `false` skips `alembic upgrade head` on container start (the deploy workflow can run it in a Cloud Run Job instead) |
 | `MIGRATION_LOCK_WAIT` | `300s` | How long a migration waits for another runner's advisory lock |
 
 ## Security
@@ -346,7 +452,7 @@ Changes to the rules are recorded too: creating, editing, activating, pausing or
 ### Network exposure
 
 - **Outbound.** MCP endpoints and every URL their OAuth metadata names must be HTTPS on port 443, without credentials, not an IP literal or a metadata host, and resolve only to public addresses. MCP endpoints must also be on the allowlist. Webhook destinations are HTTPS on the standard port.
-- **Inbound.** On Cloud Run every request except `/health` must carry `ORIGIN_AUTH_SECRET`, so only the edge proxy can reach the service. `/health` says only that the process is up. (`/healthz` is the same route under its older name; Cloud Run reserves that path and never passes it on.)
+- **Inbound.** On Cloud Run every request except `/health` must carry `ORIGIN_AUTH_SECRET`, so only the edge proxy can reach the service. The worker's `/internal/worker/tick` is exempt where `GATEWAY_WORKER_TICK` is on; Cloud Run IAM guards it. Outside Cloud Run the check is on only when you set the secret. `/health` says only that the process is up. (`/healthz` is the same route under its older name; Cloud Run reserves that path and never passes it on.)
 - **Client addresses.** uvicorn does not trust `X-Forwarded-*` from any peer but 127.0.0.1. Rate limits use `CF-Connecting-IP` only when origin auth proves the request came through Cloudflare, otherwise the rightmost `X-Forwarded-For` entry.
 - **Rate limits** are counted in Postgres (`shared_keys`, which also holds MCP sessions, sign-in marks and refresh locks; instances pass session notices over `LISTEN`/`NOTIFY`) and fail closed: if the database cannot be reached, limited routes refuse the request.
 - **Request size.** A request body over 4 MiB is refused, and over 64 KiB on the sign-in and OAuth routes, before any handler reads it.
@@ -385,9 +491,11 @@ Everything installs with `--require-hashes`, so any package, direct or transitiv
 
 ## Deploy
 
-Cloud Run + Cloud SQL + Memorystore, with Cloud KMS for the vault. The [deploy workflow](.github/workflows/deploy-cloud-run.yml) runs on every push to `main`: it runs the Test workflow, then deploys through the `production` environment, one deploy at a time.
+[`infra/gcp/README.md`](infra/gcp/README.md) describes the Cloud Run setup that Eisoptric's hosted service used: Cloud Run and Cloud SQL, with Cloud KMS for the vault. It covers the one-time setup, every deploy variable, the hardening runbooks (runtime service account, migration job, ingress), and how to stop and start the service.
 
-See [`infra/gcp/README.md`](infra/gcp/README.md) for setup, every deploy variable, and the hardening runbooks (runtime service account, migration job, ingress).
+The [deploy workflow](.github/workflows/deploy-cloud-run.yml) runs only when you start it (**Actions → Deploy Backend to Cloud Run → Run workflow**, on `main`). Pushing to `main` does not deploy. It runs the Test workflow, then deploys through the `production` environment, one deploy at a time.
+
+To use it for your own project, first change the addresses written into the workflow: `PUBLIC_WS_URL`, `CORS_ORIGINS` and `WEBAUTHN_RP_ID` are set to `eisoptric.com` there.
 
 ## Known limitations
 
@@ -414,12 +522,24 @@ These are known as of [0.1.0](CHANGELOG.md) and not yet fixed.
 - `audit_logs` and `webhook_deliveries` have no retention limit. Each upstream result can be up to 4 MB and is stored twice.
 - Each audit record encapsulates its data key separately to every approved member's key. At 50 members that costs about 1 ms of CPU, but the envelope is about 78 KiB. Making it smaller would change who can open records later, so it stays as it is.
 
+### Self-hosting
+
+The code still names Eisoptric's own addresses in a few places that no setting changes:
+
+- The `approval_url` in an `approval_pending` error is always `https://console.eisoptric.com/approvals/…` (`app/features/mcp/gateway/services/agent_messages.py`). Tell approvers to open **Approve** in your own console.
+- The agent sign-in page links to the terms and privacy pages on `eisoptric.com` (`legal_links` in `app/features/identity/oauth/controllers/oauth_pages.py`).
+- Emails and the sign-in pages carry the Eisoptric name.
+
+Without an `https://` origin in `CORS_ORIGINS`, links in emails and the passkey step of an agent's sign-in go to `https://console.eisoptric.com`. On `localhost`, use an authenticator app and open the console yourself.
+
+Google Cloud KMS and Resend are required. There is no local key store and no SMTP support.
+
 ### Deployment and tests
 
-- Each repository's deployer holds `roles/run.developer` on the whole project (see [Identities](infra/gcp/README.md#identities)), so either pipeline can change the other's Cloud Run resources. To prevent that, scope the grant to each service and to the migrate job.
+- With the setup in `infra/gcp`, each repository's deployer holds `roles/run.developer` on the whole project (see [Identities](infra/gcp/README.md#identities)), so either pipeline can change the other's Cloud Run resources. To prevent that, scope the grant to each service and to the migrate job.
 - `infra/gcp/rotate-db-password.sh` has only been run against stand-in commands, never against a second Cloud SQL instance.
 - On Cloudflare's free plan nothing sits between Cloudflare and Cloud Run, so the `*.run.app` URLs are public and `ORIGIN_AUTH_SECRET` alone keeps clients off them. Until it is rotated, a leaked value lets anyone bypass Cloudflare's rules (see [Ingress](infra/gcp/README.md#ingress-cloudflare-on-the-free-plan)).
-- The outside uptime check is a Cloud Monitoring check that `infra/gcp/uptime-checks.sh` creates (see [Uptime checks from Cloud Monitoring](infra/gcp/README.md#uptime-checks-from-cloud-monitoring)). The script has only been run against stand-in commands, and that Cloudflare's Bot Fight Mode lets Google's probes through is inferred from the worker's own checks, not yet seen.
+- The outside uptime check is a Cloud Monitoring check that `infra/gcp/uptime-checks.sh` creates (see [Uptime checks from Cloud Monitoring](infra/gcp/README.md#uptime-checks-from-cloud-monitoring)). That Cloudflare's Bot Fight Mode lets Google's probes through is inferred from the worker's own checks, not seen.
 - Tests run on SQLite by default, which does not check parameter types and takes no row locks. Changes to raw SQL, migrations or locking also need a run against PostgreSQL.
 
 ## License

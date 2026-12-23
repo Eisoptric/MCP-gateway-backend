@@ -1,6 +1,9 @@
-# Deploy Eisoptric to Google Cloud
+# Deploy to Google Cloud
 
-Each Eisoptric app is a separate GitHub repo. Push `main` to deploy that service to Cloud Run.
+This is the setup Eisoptric's hosted service ran on until December 2026, kept for anyone who runs the
+gateway on Google Cloud. Each app is a separate GitHub repo with its own deploy workflow. The
+workflows run only when started by hand; pushing to `main` deploys nothing. To switch a running
+deployment off and on again, see [Stop and start the service](#stop-and-start-the-service).
 
 - Backend: Cloud Run (API `gateway-backend`, internal webhook worker `gateway-worker`) + Cloud SQL (rate limits and MCP sessions live in Postgres too; there is no Redis)
 - Frontend: Cloud Run
@@ -62,8 +65,9 @@ Use one identity per job, each bound to one repo only:
 | one deployer per other repo | `gateway-frontend`, `gateway-ops` (repo `MCP-gateway-ops`), `acme-demo` (repo `demosystem`) | `roles/run.developer` plus `roles/run.admin` on its own service, `roles/artifactregistry.writer` on its registry, `roles/iam.serviceAccountUser` on its own runtime SA |
 
 No identity holds `roles/iam.serviceAccountUser` on the whole project. That role on the project
-lets the holder deploy a service that runs as *any* service account. The frontend repos cannot
-redeploy the backend.
+lets the holder deploy a service that runs as *any* service account. `roles/run.developer` is still
+granted on the project, so one repo's deployer can change another's Cloud Run services; scope it to
+each service to prevent that.
 
 ```bash
 REGION=asia-east1
@@ -172,7 +176,7 @@ notices over Postgres `LISTEN`/`NOTIFY`. Each API instance holds one connection 
 
 ## GitHub variables and secrets
 
-Shared by all three repos:
+Shared by the repos:
 
 | Name | Type | Used by |
 |---|---|---|
@@ -183,8 +187,8 @@ Shared by all three repos:
 | `GAR_LOCATION` | variable | all |
 | `GAR_REPOSITORY` | variable | all (default `gateway`) |
 | `RUNTIME_SERVICE_ACCOUNT` | variable | all (unset: each service keeps its current identity) |
-| `MAX_INSTANCES` | variable | all (default `2`, sized for `db-f1-micro`) |
-| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | variable | all (default `3` / `2`) |
+| `MAX_INSTANCES` | variable | backend (default `2`, sized for `db-f1-micro`), frontend (default `10`) |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | variable | backend (default `3` / `2`) |
 
 Backend only:
 
@@ -216,8 +220,10 @@ Backend only:
 | Provisioning: `CLOUD_SQL_*`, `VPC_NETWORK`, `SETUP_RUNTIME_SERVICE_ACCOUNT` | variable | see [Provision data plane](#provision-data-plane) |
 
 The public origins are fixed in the workflows, not read from GitHub: the backend sets
-`PUBLIC_WS_URL=https://api.eisoptric.com` and `CORS_ORIGINS=https://console.eisoptric.com`, and the
-frontend builds with `API_URL=https://api.eisoptric.com`. Change them in the workflow files.
+`PUBLIC_WS_URL=https://api.eisoptric.com`,
+`CORS_ORIGINS=https://console.eisoptric.com,https://ops.eisoptric.com` and
+`WEBAUTHN_RP_ID=eisoptric.com`, and the frontend builds with `API_URL=https://api.eisoptric.com`.
+Change them in the workflow files. Ops reads its API address from the variable `BACKEND_PUBLIC_URL`.
 
 Runtime secrets live in **Secret Manager**, not GitHub. Cloud Run mounts them directly (see the
 table below), so the deploy job never reads their values:
@@ -226,7 +232,7 @@ table below), so the deploy job never reads their values:
 |---|---|
 | `DATABASE_URL` | yes |
 | `ORIGIN_AUTH_SECRET` | yes on Cloud Run |
-| `GATEWAY_GITHUB_OAUTH_CLIENT_ID` / `_SECRET`, `GATEWAY_GOOGLE_OAUTH_CLIENT_ID` / `_SECRET` | for social sign-in |
+| `GATEWAY_GITHUB_OAUTH_CLIENT_ID` / `_SECRET`, `GATEWAY_GOOGLE_OAUTH_CLIENT_ID` / `_SECRET` | for connecting GitHub's and Google's MCP servers |
 | `RESEND_API_KEY`, `RESEND_FROM` | for email |
 | `SEED_USER_EMAIL` | only read when `SEED_ON_DEPLOY=true` |
 
@@ -243,10 +249,12 @@ Frontend / Ops:
 |---|---|
 | `FRONTEND_CLOUD_RUN_SERVICE` | variable, e.g. `gateway-frontend` |
 | `OPS_CLOUD_RUN_SERVICE` | variable, e.g. `gateway-ops` |
+| `BACKEND_PUBLIC_URL` | variable, ops only: the API's public origin |
 
-The public API origin is `https://api.eisoptric.com`. The frontend bakes it into the `/gateway-api`
+The public API origin was `https://api.eisoptric.com`. The frontend bakes it into the `/gateway-api`
 HTTP rewrite, and the backend sets `PUBLIC_WS_URL` to it so MCP OAuth callbacks use
-`${PUBLIC_WS_URL}/mcp-servers/oauth/callback`. A `BACKEND_PUBLIC_URL` variable is no longer read.
+`${PUBLIC_WS_URL}/mcp-servers/oauth/callback`. The backend and the frontend do not read
+`BACKEND_PUBLIC_URL`.
 
 ### Secrets per service
 
@@ -267,15 +275,49 @@ unmounted.
 Frontend and backend go to Cloud Run only through GitHub Actions. Do not deploy them with a local `docker push` or `gcloud run` unless that path is explicitly requested.
 
 1. Run **Provision Google Cloud Resources** once from the backend repo.
-2. Push `main` on backend. Actions tests the commit, waits for the `production` environment's reviewers, builds `linux/amd64` and deploys that image digest. If `MIGRATIONS_JOB=true`, it runs `alembic upgrade head` once in the migration job before deploying either service. Environment variables come from this repo's GitHub variables and the workflow, secrets from Secret Manager, and that file replaces the Cloud Run environment.
-3. Push `main` on frontend, then dashboard. Deploy backend before frontend, because the frontend calls the new API as soon as it starts.
+2. In the backend repo, start **Actions → Deploy Backend to Cloud Run → Run workflow** on `main`. Actions tests the commit, waits for the `production` environment's reviewers, builds `linux/amd64` and deploys that image digest. If `MIGRATIONS_JOB=true`, it runs `alembic upgrade head` once in the migration job before deploying either service. Environment variables come from this repo's GitHub variables and the workflow, secrets from Secret Manager, and that file replaces the Cloud Run environment.
+3. Start the same way **Deploy Frontend to Cloud Run**, then **Deploy Ops to Cloud Run**. Deploy backend before frontend, because the frontend calls the new API as soon as it starts.
 
-Each deploy workflow also has **Run workflow** for a manual release. It deploys only when run on `main`.
+The backend and frontend workflows refuse to deploy from any branch but `main`. In ops, only the Workload
+Identity condition above stops another branch.
 
 The container runs as uid 10001. uvicorn no longer gets `--proxy-headers --forwarded-allow-ips='*'`,
 so it trusts `X-Forwarded-*` only from 127.0.0.1. Behind Cloud Run, `request.client` is the Google
 front end and `request.url.scheme` is `http`. Code that needs the public origin or scheme must use
 `PUBLIC_WS_URL` (`app/core/public_origin.py`), not `request.base_url`.
+
+## Stop and start the service
+
+Stopping keeps every setting and all data: Cloud Run services are scaled to zero, the scheduler job
+and the uptime alerts are paused, and Cloud SQL is stopped. A stopped Cloud SQL instance is still
+billed for its storage and backups.
+
+```bash
+P=your-gcp-project; R=asia-east1
+
+# Stop
+gcloud scheduler jobs pause gateway-worker-tick --location $R --project $P
+for s in gateway-ops gateway-frontend gateway-backend gateway-worker; do
+  gcloud run services update $s --scaling=0 --region $R --project $P
+done
+gcloud sql instances patch gateway-pg --activation-policy=NEVER --project $P
+```
+
+`uptime-checks.sh` emails you when the API or the console is down. Find its two policies with
+`gcloud monitoring policies list --project $P` and switch each off with
+`gcloud monitoring policies update POLICY --no-enabled --project $P` (`--enabled` turns it on again).
+
+```bash
+# Start: the database first, because the API needs it to start
+gcloud sql instances patch gateway-pg --activation-policy=ALWAYS --project $P
+for s in gateway-backend gateway-worker gateway-frontend gateway-ops; do
+  gcloud run services update $s --scaling=auto --region $R --project $P
+done
+gcloud scheduler jobs resume gateway-worker-tick --location $R --project $P
+```
+
+Do not start a deploy workflow while the service is stopped: the migration job cannot reach the
+database.
 
 ## Runbooks
 
@@ -327,16 +369,13 @@ project-wide.
 
 The API (`gateway-backend`), the worker (`gateway-worker`) and the migration job all use Direct
 VPC egress (`--network`/`--subnet`, `VPC_NETWORK` and `VPC_SUBNET`, both `default` when unset),
-private ranges only, which kept them in reach of Memorystore while it was used. No serverless VPC connector is needed, and each deploy
+private ranges only. No serverless VPC connector is needed, and each deploy
 passes `--clear-vpc-connector` so a revision that used one drops it. Cloud SQL always goes through
 the Cloud SQL connection, not the VPC.
 
-Memorystore is no longer used. Once a deploy from this version is serving, delete the
-`gateway-redis` instance and the `REDIS_URL` and `REDIS_CA` secrets. Whether the services still need
-VPC egress at all then depends only on how they reach Cloud SQL; check that before removing it.
-
-Two connectors from that time, `gateway-vpc` (`10.9.0.0/28`, in a bad state) and `gateway-vpc-2`
-(`10.9.0.16/28`), are no longer used once a deploy from this version is serving. Delete them then.
+A deployment set up before December 20, 2026 may still have a Memorystore instance (`gateway-redis`),
+the `REDIS_URL` and `REDIS_CA` secrets, and serverless VPC connectors. Nothing uses them any more:
+delete them once a deploy from this version is serving.
 
 ### Worker schedule
 
