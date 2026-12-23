@@ -1,9 +1,7 @@
 name: Deploy Backend to Cloud Run
 
+# Started by hand only. Eisoptric's hosted service is stopped, so a push to main must not deploy.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:

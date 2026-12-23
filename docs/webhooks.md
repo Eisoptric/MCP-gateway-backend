@@ -1,6 +1,6 @@
 # Webhooks
 
-Webhooks are included with Pro, Team, and Enterprise. Eisoptric notifies an organization's HTTPS endpoint after an approval transition. A successful response means the endpoint accepted the notification. It does not mean the agent resumed or that the tool ran.
+The gateway notifies an organization's HTTPS endpoint after an approval transition. A successful response means the endpoint accepted the notification. It does not mean the agent resumed or that the tool ran.
 
 ## Events
 
