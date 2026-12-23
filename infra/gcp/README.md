@@ -293,8 +293,8 @@ and the uptime alerts are paused, and Cloud SQL is stopped. A stopped Cloud SQL 
 billed for its storage and backups.
 
 The commands use the default names. If you set `BACKEND_CLOUD_RUN_SERVICE`,
-`FRONTEND_CLOUD_RUN_SERVICE`, `OPS_CLOUD_RUN_SERVICE` or `CLOUD_SQL_INSTANCE` to something else, use
-your names in both blocks.
+`FRONTEND_CLOUD_RUN_SERVICE`, `OPS_CLOUD_RUN_SERVICE` or `CLOUD_SQL_INSTANCE` to something else, or ran
+`worker-scheduler.sh` with your own `WORKER_SERVICE` or `JOB_NAME`, use your names in both blocks.
 
 ```bash
 P=your-gcp-project; R=asia-east1
@@ -309,7 +309,7 @@ gcloud sql instances patch gateway-pg --activation-policy=NEVER --project $P
 
 `uptime-checks.sh` emails you when the API or the console is down. Find its two policies with
 `gcloud monitoring policies list --project $P` and switch each off with
-`gcloud monitoring policies update POLICY --no-enabled --project $P` (`--enabled` turns it on again).
+`gcloud monitoring policies update POLICY --no-enabled --project $P`.
 
 ```bash
 # Start: the database first, because the API needs it to start
@@ -319,6 +319,9 @@ for s in gateway-backend gateway-worker gateway-frontend gateway-ops; do
 done
 gcloud scheduler jobs resume gateway-worker-tick --location $R --project $P
 ```
+
+If you switched the two alert policies off, switch each on again once the API and the console answer:
+`gcloud monitoring policies update POLICY --enabled --project $P`.
 
 Do not start a deploy workflow while the service is stopped: the migration job cannot reach the
 database.
