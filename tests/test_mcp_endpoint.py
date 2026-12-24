@@ -94,6 +94,80 @@ async def test_changing_the_endpoint_does_not_forward_the_saved_token(client, mo
     assert len(seen) == 3
 
 
+@pytest.mark.asyncio
+async def test_replacement_token_is_not_retried_to_the_previous_endpoint(client, monkeypatch):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.db.database import get_session
+    from app.features.mcp.gateway.services.gateway_mcp import gateway_mcp
+    from app.features.mcp.servers.services import mcp_connect
+    from app.features.mcp.servers.services.mcp_grant import read_grant
+    from app.features.mcp.servers.services.mcp_remote import McpUnauthorized
+    from app.main import app
+    from app.models import McpServer, Tool
+
+    async def listed(_endpoint, _authorization="", **_kwargs):
+        return [
+            {
+                "name": "repo.read",
+                "description": "Read",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
+
+    monkeypatch.setattr(mcp_connect, "list_remote_tools", listed)
+    old_endpoint = "https://api.githubcopilot.com/mcp"
+    new_endpoint = "https://mcp.notion.com/mcp"
+    created = await client.post(
+        "/mcp-servers",
+        json={"name": "Race", "endpoint": old_endpoint, "authorization": "old-token"},
+    )
+    assert created.status_code == 201, created.text
+    server_id = created.json()["id"]
+    sent: list[tuple[str, str]] = []
+
+    async def called(endpoint, _tool, _arguments, authorization="", **_kwargs):
+        sent.append((endpoint, authorization))
+        if len(sent) == 1:
+            replaced = await client.post(
+                "/mcp-servers",
+                json={"name": "Race", "endpoint": new_endpoint, "authorization": "new-token"},
+            )
+            assert replaced.status_code == 201, replaced.text
+            raise McpUnauthorized("Bearer", endpoint)
+        return {"content": [{"type": "text", "text": "unexpected retry"}]}
+
+    monkeypatch.setattr(
+        "app.features.mcp.gateway.services.gateway_mcp.call_remote_tool",
+        called,
+    )
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        tool = await session.scalar(
+            select(Tool)
+            .options(selectinload(Tool.mcp_server))
+            .where(Tool.mcp_server_id == server_id)
+        )
+        with pytest.raises(HTTPException) as changed:
+            await gateway_mcp._proxy(session, tool, {})
+        assert changed.value.status_code == 409
+    finally:
+        await generator.aclose()
+
+    assert sent == [(old_endpoint, "old-token")]
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        server = await session.get(McpServer, server_id)
+        grant = await read_grant(session, server, fresh=True)
+        assert server.endpoint == new_endpoint
+        assert grant["access_token"] == "new-token"
+    finally:
+        await generator.aclose()
+
+
 def test_endpoint_must_use_port_443():
     from app.features.mcp.servers.services.mcp_endpoint import require_mcp_endpoint
 

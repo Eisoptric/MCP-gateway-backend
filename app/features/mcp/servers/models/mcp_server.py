@@ -6,7 +6,7 @@ from typing import Optional
 from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.core.ids import utcnow
+from app.core.ids import new_revision, utcnow
 from app.db.database import Base
 from app.shared.models.associations import employee_mcp_servers
 
@@ -23,6 +23,7 @@ class McpServer(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     endpoint: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    connection_generation: Mapped[str] = mapped_column(String(64), default=new_revision, nullable=False)
     credential_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     oauth_scope: Mapped[str] = mapped_column(Text, default="", nullable=False)
     token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

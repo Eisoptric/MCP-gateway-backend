@@ -7,13 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.ids import new_id
+from app.core.ids import new_id, new_revision
 from app.models import McpServer, Tool, User
 from app.core.enums import ToolStatus, ToolType
 from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_endpoint, split_url_credential
 from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
 from app.features.mcp.servers.services.mcp_hosts import organization_hosts
-from app.features.mcp.servers.services.mcp_grant import read_grant, write_grant
+from app.features.mcp.servers.services.mcp_grant import McpGrantGenerationMismatch, read_grant, write_grant
 from app.features.mcp.servers.services.mcp_remote import McpUnauthorized, list_remote_tools
 
 
@@ -35,6 +35,12 @@ def _exposed(server_name: str, upstream: str, taken: set[str]) -> str:
 
 
 class McpConnectService:
+    async def _lock_generation(self, session: AsyncSession, server: McpServer, expected: str) -> None:
+        """Lock the complete connection row and refuse to overwrite a newer replacement."""
+        await session.refresh(server, with_for_update=True)
+        if server.connection_generation != expected:
+            raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again")
+
     async def connect(
         self,
         session: AsyncSession,
@@ -65,6 +71,7 @@ class McpConnectService:
                 McpServer.name == label,
             )
         )
+        expected_generation = existing.connection_generation if existing is not None else ""
         endpoint_changed = existing is not None and existing.endpoint.strip() != url
         token = ""
         if authorization is not None:
@@ -74,6 +81,8 @@ class McpConnectService:
                 token = (await read_grant(session, existing))["access_token"]
             except SecretNeedsReconnect as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, "This connection needs to be signed in again") from exc
+            except McpGrantGenerationMismatch as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again") from exc
         try:
             discovered = await list_remote_tools(url, token, extra_hosts=approved)
         except McpUnauthorized as exc:
@@ -86,12 +95,25 @@ class McpConnectService:
                 organization_id=user.organization_id,
                 name=label,
                 endpoint=url,
+                connection_generation=new_revision(),
                 status="active",
             )
             session.add(server)
             await session.flush()
         else:
             server = existing
+            await self._lock_generation(session, server, expected_generation)
+            preserved_grant = None
+            if authorization is None and not endpoint_changed:
+                try:
+                    preserved_grant = await read_grant(session, server, fresh=True)
+                except SecretNeedsReconnect as exc:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT, "This connection needs to be signed in again"
+                    ) from exc
+                except McpGrantGenerationMismatch as exc:
+                    raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again") from exc
+            server.connection_generation = new_revision()
             server.endpoint = url
             server.status = "active"
         if authorization is not None:
@@ -105,6 +127,8 @@ class McpConnectService:
                 await write_grant(session, server, {})
         elif endpoint_changed:
             await write_grant(session, server, {})
+        elif existing is not None:
+            await write_grant(session, server, preserved_grant or {})
         await self._store_tools(session, server, discovered)
         result = await session.execute(
             select(McpServer).options(selectinload(McpServer.tools)).where(McpServer.id == server.id)
@@ -119,19 +143,31 @@ class McpConnectService:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "MCP server has no endpoint")
         approved = await organization_hosts(session, server.organization_id)
         url = await async_require_mcp_endpoint(server.endpoint, approved)
+        expected_generation = server.connection_generation
         from app.features.mcp.oauth.services.mcp_oauth import mcp_oauth
 
-        secret = await mcp_oauth.authorization_for(session, server)
+        secret = await mcp_oauth.authorization_for(session, server, expected_generation=expected_generation)
         try:
             discovered = await list_remote_tools(url, secret, extra_hosts=approved)
         except McpUnauthorized:
-            secret = await mcp_oauth.refresh_after_reject(session, server, secret)
+            secret = await mcp_oauth.refresh_after_reject(
+                session, server, secret, expected_generation=expected_generation
+            )
             if not secret:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Access token was rejected") from None
             try:
                 discovered = await list_remote_tools(url, secret, extra_hosts=approved)
             except McpUnauthorized as exc:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Access token was rejected") from exc
+        await self._lock_generation(session, server, expected_generation)
+        try:
+            grant = await read_grant(session, server, fresh=True)
+        except SecretNeedsReconnect as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This connection needs to be signed in again") from exc
+        except McpGrantGenerationMismatch as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again") from exc
+        server.connection_generation = new_revision()
+        await write_grant(session, server, grant)
         await self._store_tools(session, server, discovered)
         result = await session.execute(
             select(McpServer).options(selectinload(McpServer.tools)).where(McpServer.id == server.id)

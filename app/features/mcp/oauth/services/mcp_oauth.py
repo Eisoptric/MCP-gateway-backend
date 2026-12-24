@@ -26,7 +26,7 @@ from app.features.identity.auth.services.auth_service import hash_token
 from app.features.execution.activity.services.audit_service import audit_service
 from app.features.credentials.vault.services.credential_service import open_secret, seal
 from app.features.mcp.oauth.services.mcp_oauth_page import render_oauth_callback_page as _page
-from app.features.mcp.servers.services.mcp_grant import read_grant, write_grant
+from app.features.mcp.servers.services.mcp_grant import McpGrantGenerationMismatch, read_grant, write_grant
 from app.features.mcp.servers.services import mcp_endpoint as _endpoint_checks
 from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_endpoint
 from app.features.mcp.servers.services.mcp_remote import McpUnauthorized, list_remote_tools
@@ -38,7 +38,14 @@ PENDING_TTL = timedelta(minutes=15)
 # How long a finished sign-in's outcome stays readable after its deadline.
 OUTCOME_TTL = timedelta(minutes=10)
 # What a refresh reads from the connection row, reloaded once the row is locked.
-_GRANT_COLUMNS = ("credential_id", "token_expires_at", "oauth_token_endpoint", "oauth_client_id", "oauth_resource")
+_GRANT_COLUMNS = (
+    "connection_generation",
+    "credential_id",
+    "token_expires_at",
+    "oauth_token_endpoint",
+    "oauth_client_id",
+    "oauth_resource",
+)
 
 _refresh_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -801,7 +808,13 @@ class McpOAuth:
             },
         )
 
-    async def authorization_for(self, session: AsyncSession, server: McpServer | None) -> str:
+    async def authorization_for(
+        self,
+        session: AsyncSession,
+        server: McpServer | None,
+        *,
+        expected_generation: str | None,
+    ) -> str:
         if server is None:
             return ""
         from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
@@ -810,23 +823,39 @@ class McpOAuth:
             grant = await read_grant(session, server)
         except SecretNeedsReconnect as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, "This connection needs to be signed in again") from exc
+        except McpGrantGenerationMismatch as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again") from exc
         secret = grant["access_token"]
         expires = server.token_expires_at
         if expires is not None and _aware(expires) <= utcnow() + timedelta(seconds=60):
-            refreshed = await self._refresh(session, server, used=secret)
+            refreshed = await self._refresh(session, server, used=secret, expected_generation=expected_generation)
             if refreshed:
                 return refreshed
         if secret:
             await self._audit_open(session, server, "upstream_mcp")
         return secret
 
-    async def refresh_after_reject(self, session: AsyncSession, server: McpServer | None, rejected: str = "") -> str:
+    async def refresh_after_reject(
+        self,
+        session: AsyncSession,
+        server: McpServer | None,
+        rejected: str = "",
+        *,
+        expected_generation: str | None,
+    ) -> str:
         """A new access token after the upstream refused `rejected`."""
         if server is None:
             return ""
-        return await self._refresh(session, server, used=rejected)
+        return await self._refresh(session, server, used=rejected, expected_generation=expected_generation)
 
-    async def _refresh(self, session: AsyncSession, server: McpServer, *, used: str = "") -> str:
+    async def _refresh(
+        self,
+        session: AsyncSession,
+        server: McpServer,
+        *,
+        used: str = "",
+        expected_generation: str | None,
+    ) -> str:
         """Exchange the refresh token, one caller at a time per connection.
 
         A provider that rotates refresh tokens revokes the grant when an old one is presented
@@ -839,19 +868,34 @@ class McpOAuth:
 
         async with _distributed_refresh_lock(server.id):
             await session.refresh(server, attribute_names=_GRANT_COLUMNS)
+            if server.connection_generation != expected_generation:
+                await session.commit()
+                raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again")
             try:
                 grant = await read_grant(session, server, fresh=True)
             except SecretNeedsReconnect as exc:
                 await session.commit()
                 raise HTTPException(status.HTTP_409_CONFLICT, "This connection needs to be signed in again") from exc
+            except McpGrantGenerationMismatch as exc:
+                await session.commit()
+                raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again") from exc
             current = grant["access_token"]
             if used and current and current != used:
                 await self._audit_open(session, server, "upstream_mcp")
                 await session.commit()
                 return current
-            return await self._exchange_refresh(session, server, grant)
+            return await self._exchange_refresh(
+                session, server, grant, expected_generation=expected_generation
+            )
 
-    async def _exchange_refresh(self, session: AsyncSession, server: McpServer, grant: dict[str, str]) -> str:
+    async def _exchange_refresh(
+        self,
+        session: AsyncSession,
+        server: McpServer,
+        grant: dict[str, str],
+        *,
+        expected_generation: str | None,
+    ) -> str:
         refresh = grant["refresh_token"]
         token_endpoint = server.oauth_token_endpoint
         client_id = server.oauth_client_id
@@ -878,6 +922,9 @@ class McpOAuth:
         if not access:
             return ""
         await session.refresh(server, attribute_names=_GRANT_COLUMNS, with_for_update=True)
+        if server.connection_generation != expected_generation:
+            await session.commit()
+            raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again")
         rotated = str(token.get("refresh_token") or "")
         if rotated:
             grant["refresh_token"] = rotated

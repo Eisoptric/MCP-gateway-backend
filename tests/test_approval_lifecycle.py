@@ -417,7 +417,7 @@ async def test_the_gateway_raises_not_sent_only_for_a_claimed_call(client, monke
     from app.features.mcp.gateway.services.gateway_mcp import gateway_mcp
     from app.models import Tool
 
-    async def unavailable(_session, _server):
+    async def unavailable(_session, _server, *, expected_generation):
         raise KeyUnavailable()
 
     monkeypatch.setattr(mcp_oauth, "authorization_for", unavailable)
