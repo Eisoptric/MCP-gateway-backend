@@ -30,6 +30,15 @@ Notable changes to MCP Gateway Backend. The format follows [Keep a Changelog](ht
 
 - `mcp.cloudflare.com`, `run.googleapis.com`, `redis.googleapis.com`, `sqladmin.googleapis.com` (Cloud SQL), `api.alphaxiv.org` and `mcp.withwandb.com` are approved MCP hosts. Google sign-in may now ask for `auth/run`, `auth/redis.read-write` and `auth/cloudsql`, the one scope each of those servers advertises; `cloud-platform` is still never requested.
 
+### Security
+
+- `GET /org/credentials` now needs team write access. Before, any active member could read the provider, endpoint, secret names and paths of the organization's credentials.
+- A connection now carries a generation that changes whenever its endpoint, credential or tools are replaced (migration `072_mcp_connection_generation`), and the stored grant is stamped with it. A call that began before a replacement gets `409 MCP connection changed; try again` instead of sending the new credential to the previous endpoint.
+- Upstream MCP sessions are kept per organization and connection, not per credential. Two organizations, or two connections, that use the same upstream credential no longer share a session id or its cookies. Replacing a connection, refreshing its token or removing it forgets its sessions.
+- An MCP sign-in cannot be finished after the admin who started it lost team write access or was disabled, or after the organization was suspended. The change cancels the pending sign-in, and the callback checks the access again before it exchanges the code.
+- An approval asked under a tool set's fallback, with no policy, is invalidated once a policy covers that call, before a vote or the execution counts. Any difference in the policy or its version invalidates now; before, only a version difference on a request that had one did.
+- The limit of 100 pending approvals per agent holds under concurrent requests: the count and the insert run under a lock on the agent's row.
+
 ### Fixed
 
 - A mistyped code on the agent sign-in page (`/oauth/login/code`) ended the sign-in with "That code is incorrect or expired", with no field to try again, so one typo meant starting over for a new code. The page now shows the form again with the same challenge and a message, while the challenge still has guesses left (5 per code, as before). It ends the sign-in only once the code is used up or expired, and then says to start again. The console's sign-in already kept the form.
