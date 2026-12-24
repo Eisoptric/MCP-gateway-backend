@@ -762,8 +762,11 @@ class GatewayMcp(ClientAgentMixin):
 
         server = tool.mcp_server
         endpoint = (server.endpoint if server is not None else "") or tool.mcp_endpoint
+        connection_generation = server.connection_generation if server is not None else None
         try:
-            secret = await mcp_oauth.authorization_for(session, server)
+            secret = await mcp_oauth.authorization_for(
+                session, server, expected_generation=connection_generation
+            )
         except Exception as exc:
             # The key service is down, or the connection needs signing in again.
             if claimed:
@@ -784,7 +787,9 @@ class GatewayMcp(ClientAgentMixin):
                 raise NotSent() from exc
             raise
         except McpUnauthorized:
-            secret = await mcp_oauth.refresh_after_reject(session, server, secret)
+            secret = await mcp_oauth.refresh_after_reject(
+                session, server, secret, expected_generation=connection_generation
+            )
             if not secret:
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, "MCP server returned HTTP 401") from None
             await session.commit()

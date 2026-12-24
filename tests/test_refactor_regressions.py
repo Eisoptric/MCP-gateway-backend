@@ -187,7 +187,9 @@ async def test_mcp_oauth_refresh_releases_transaction_during_http_exchange(clien
             return {"access_token": "new-tok", "refresh_token": "ref-2", "expires_in": 3600}
 
         monkeypatch.setattr(oauth_mod, "_token", fake_token)
-        refreshed = await oauth_mod.mcp_oauth.authorization_for(session, server)
+        refreshed = await oauth_mod.mcp_oauth.authorization_for(
+            session, server, expected_generation=server.connection_generation
+        )
         assert refreshed == "new-tok"
         assert seen["in_transaction_during_http"] is False
     finally:

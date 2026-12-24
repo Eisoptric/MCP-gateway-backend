@@ -42,9 +42,9 @@ async def test_no_transaction_is_open_while_the_upstream_is_called(client, monke
 
     original = mcp_oauth.authorization_for
 
-    async def remember(session, server):
+    async def remember(session, server, *, expected_generation):
         seen["session"] = session
-        return await original(session, server)
+        return await original(session, server, expected_generation=expected_generation)
 
     async def called(endpoint, tool, arguments, authorization="", **_kwargs):
         seen["open"] = seen["session"].in_transaction()
