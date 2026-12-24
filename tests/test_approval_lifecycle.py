@@ -66,13 +66,16 @@ def test_requirements_come_from_the_group_list_then_the_single_group():
 
 
 def test_an_approval_knows_when_its_rules_changed():
+    fallback = _approval()
+    assert not fallback.policy_changed(None, None)
+    assert fallback.policy_changed("p2", 9)
     unversioned = _approval(policy_id="p1")
-    assert not unversioned.policy_changed("p2", 9)
+    assert unversioned.policy_changed("p2", 9)
     asked = _approval(policy_id="p1", policy_version=3)
     assert not asked.policy_changed("p1", 3)
     assert asked.policy_changed("p1", 4)
     assert asked.policy_changed("p2", 3)
-    assert not asked.policy_changed(None, 3)
+    assert asked.policy_changed(None, 3)
 
     under = _approval(approval_policy_id="ap1", approval_policy_version=2)
     assert under.approval_policy_changed(None)
