@@ -45,6 +45,9 @@ async def test_org_secrets_stay_on_the_server(client):
     assert accepted.status_code == 200, accepted.text
     headers = {"Authorization": f"Bearer {accepted.json()['token']}"}
 
+    denied_metadata = await client.get("/org/credentials", headers=headers)
+    assert denied_metadata.status_code == 403
+    assert denied_metadata.json()["detail"] == "Missing team.write access"
     denied_read = await client.get("/org/credentials/secrets", headers=headers)
     assert denied_read.status_code == 403
     denied_write = await client.post(

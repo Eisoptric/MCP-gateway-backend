@@ -24,7 +24,7 @@ def serialize_credential(row: OrgCredential) -> CredentialRead:
 
 
 @router.get("", response_model=list[CredentialRead])
-async def list_credentials(session: SessionDep, user: CurrentUser):
+async def list_credentials(session: SessionDep, user: CurrentUser, _access: TeamWrite):
     rows = await credential_service.list_credentials(session, user.organization_id)
     return [serialize_credential(row) for row in rows]
 
