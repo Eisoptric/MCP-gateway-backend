@@ -504,6 +504,80 @@ def _notion_flow(monkeypatch, exchanged: list):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "nonce"),
+    [
+        ({"role": "viewer"}, "revoked-role-1"),
+        ({"status": "disabled"}, "disabled-user-1"),
+    ],
+)
+async def test_authority_changes_cancel_a_pending_sign_in_before_token_exchange(
+    client, monkeypatch, change, nonce
+):
+    from tests.test_org_hardening import _member
+
+    monkeypatch.delenv("PUBLIC_WS_URL", raising=False)
+    exchanged: list = []
+    _notion_flow(monkeypatch, exchanged)
+    await _member(client, f"backup-{nonce}@example.com", role="admin")
+    state = await _start_notion(client, nonce)
+    members = (await client.get("/org/members")).json()
+    initiator = next(member for member in members if member["email"] == "rick@example.com")
+
+    changed = await client.patch(f"/org/members/{initiator['id']}", json=change)
+    assert changed.status_code == 200, changed.text
+    page = await client.get("/mcp-servers/oauth/callback", params={"code": "code-1", "state": state})
+    assert "expired" in page.text
+    assert exchanged == []
+
+    from sqlalchemy import select
+
+    from app.db.database import get_session
+    from app.main import app
+    from app.models import McpOAuthPending
+
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        pending = await session.scalar(select(McpOAuthPending).where(McpOAuthPending.nonce == nonce))
+    finally:
+        await generator.aclose()
+    assert pending.status == "failed"
+    assert pending.reason == "access_revoked"
+    assert pending.verifier_ciphertext == "" and pending.client_secret_ciphertext == ""
+
+
+@pytest.mark.asyncio
+async def test_callback_rechecks_current_team_write_before_token_exchange(client, monkeypatch):
+    monkeypatch.delenv("PUBLIC_WS_URL", raising=False)
+    exchanged: list = []
+    _notion_flow(monkeypatch, exchanged)
+    state = await _start_notion(client, "recheck-team-write-1")
+
+    from sqlalchemy import select
+
+    from app.db.database import get_session
+    from app.main import app
+    from app.models import Employee, User
+
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        employee = await session.scalar(
+            select(Employee).join(User, User.id == Employee.user_id).where(User.email == "rick@example.com")
+        )
+        assert employee is not None
+        employee.permissions = {**employee.permissions, "team": "read"}
+        await session.commit()
+    finally:
+        await generator.aclose()
+
+    page = await client.get("/mcp-servers/oauth/callback", params={"code": "code-1", "state": state})
+    assert "access changed" in page.text.lower()
+    assert exchanged == []
+
+
+@pytest.mark.asyncio
 async def test_a_sign_in_link_opened_in_another_browser_stores_nothing(client, monkeypatch):
     # An admin starts a sign-in and sends the provider link to someone else. When that person
     # consents, their browser lacks the starting browser's cookie, so no token is stored.

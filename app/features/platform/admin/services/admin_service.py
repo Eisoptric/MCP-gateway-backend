@@ -376,6 +376,7 @@ class AdminService:
         status: str | None = None,
     ) -> Organization:
         org = await self.get_org(session, organization_id)
+        previous_status = org.status
         changed: dict[str, str] = {}
         if name is not None:
             cleaned = name.strip()
@@ -390,6 +391,10 @@ class AdminService:
             org.status = cleaned
             changed["status"] = cleaned
         await session.flush()
+        if previous_status != org.status and org.status == "suspended":
+            from app.features.mcp.oauth.services.mcp_oauth import mcp_oauth
+
+            await mcp_oauth.cancel_pending_for_organization(session, org.id)
         if changed:
             await audit_service.log(
                 session,
