@@ -94,6 +94,80 @@ async def test_changing_the_endpoint_does_not_forward_the_saved_token(client, mo
     assert len(seen) == 3
 
 
+@pytest.mark.asyncio
+async def test_replacement_token_is_not_retried_to_the_previous_endpoint(client, monkeypatch):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.db.database import get_session
+    from app.features.mcp.gateway.services.gateway_mcp import gateway_mcp
+    from app.features.mcp.servers.services import mcp_connect
+    from app.features.mcp.servers.services.mcp_grant import read_grant
+    from app.features.mcp.servers.services.mcp_remote import McpUnauthorized
+    from app.main import app
+    from app.models import McpServer, Tool
+
+    async def listed(_endpoint, _authorization="", **_kwargs):
+        return [
+            {
+                "name": "repo.read",
+                "description": "Read",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
+
+    monkeypatch.setattr(mcp_connect, "list_remote_tools", listed)
+    old_endpoint = "https://api.githubcopilot.com/mcp"
+    new_endpoint = "https://mcp.notion.com/mcp"
+    created = await client.post(
+        "/mcp-servers",
+        json={"name": "Race", "endpoint": old_endpoint, "authorization": "old-token"},
+    )
+    assert created.status_code == 201, created.text
+    server_id = created.json()["id"]
+    sent: list[tuple[str, str]] = []
+
+    async def called(endpoint, _tool, _arguments, authorization="", **_kwargs):
+        sent.append((endpoint, authorization))
+        if len(sent) == 1:
+            replaced = await client.post(
+                "/mcp-servers",
+                json={"name": "Race", "endpoint": new_endpoint, "authorization": "new-token"},
+            )
+            assert replaced.status_code == 201, replaced.text
+            raise McpUnauthorized("Bearer", endpoint)
+        return {"content": [{"type": "text", "text": "unexpected retry"}]}
+
+    monkeypatch.setattr(
+        "app.features.mcp.gateway.services.gateway_mcp.call_remote_tool",
+        called,
+    )
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        tool = await session.scalar(
+            select(Tool)
+            .options(selectinload(Tool.mcp_server))
+            .where(Tool.mcp_server_id == server_id)
+        )
+        with pytest.raises(HTTPException) as changed:
+            await gateway_mcp._proxy(session, tool, {})
+        assert changed.value.status_code == 409
+    finally:
+        await generator.aclose()
+
+    assert sent == [(old_endpoint, "old-token")]
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        server = await session.get(McpServer, server_id)
+        grant = await read_grant(session, server, fresh=True)
+        assert server.endpoint == new_endpoint
+        assert grant["access_token"] == "new-token"
+    finally:
+        await generator.aclose()
+
+
 def test_endpoint_must_use_port_443():
     from app.features.mcp.servers.services.mcp_endpoint import require_mcp_endpoint
 
@@ -292,6 +366,16 @@ async def test_an_upstream_cookie_never_reaches_another_call_on_the_shared_clien
     assert not built[0].cookies
 
 
+_SESSION_SCOPE = {"organization_id": "org-a", "server_id": "mcp-a"}
+
+
+async def _scoped_call(mcp_remote, token="token", *, scope=None):
+    selected = _SESSION_SCOPE if scope is None else scope
+    return await mcp_remote.call_remote_tool(
+        "https://mcp.notion.com/mcp", "t", {}, token, **selected
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_dead_kept_connection_retries_initialize_but_never_a_tool_call(monkeypatch):
     import httpx
@@ -310,18 +394,18 @@ async def test_a_dead_kept_connection_retries_initialize_but_never_a_tool_call(m
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": []}})
 
     _mock_upstream(monkeypatch, handler)
-    assert "result" in await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    assert "result" in await _scoped_call(mcp_remote)
     assert seen == ["initialize", "initialize", "tools/call"]
 
     seen.clear()
     fail["tools/call"] = 1
     with pytest.raises(mcp_remote.McpTimeout):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     # The session from the first call is reused, so tools/call goes first, and is still never resent.
     assert seen == ["tools/call"]
     # The failure drops the kept session: the next call opens a new one.
     seen.clear()
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     assert seen == ["initialize", "tools/call"]
 
 
@@ -377,9 +461,9 @@ async def test_a_kept_session_skips_initialize_on_the_next_call(monkeypatch):
 
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
-    await mcp_remote.list_remote_tools("https://mcp.notion.com/mcp", "token")
+    await _scoped_call(mcp_remote)
+    await _scoped_call(mcp_remote)
+    await mcp_remote.list_remote_tools("https://mcp.notion.com/mcp", "token", **_SESSION_SCOPE)
     assert upstream.methods() == ["initialize", "tools/call", "tools/call", "tools/list"]
     assert {sid for _t, method, sid, _c in upstream.seen if method != "initialize"} == {"s1-token"}
     (kept,) = mcp_remote._sessions.values()
@@ -403,7 +487,7 @@ async def test_request_ids_are_not_reused_within_a_kept_session(monkeypatch):
 
     _mock_upstream(monkeypatch, handler)
     for _ in range(3):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     assert len(ids) == 4 and len(set(ids)) == 4
 
 
@@ -413,10 +497,10 @@ async def test_another_credential_never_shares_a_session_or_its_cookies(monkeypa
 
     upstream = _Upstream()
     built = _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "org-a-token")
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "org-b-token")
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "org-a-token")
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "org-b-token")
+    await _scoped_call(mcp_remote, "org-a-token")
+    await _scoped_call(mcp_remote, "org-b-token")
+    await _scoped_call(mcp_remote, "org-a-token")
+    await _scoped_call(mcp_remote, "org-b-token")
     assert len(built) == 1 and not built[0].cookies
     assert upstream.seen == [
         ("org-a-token", "initialize", None, None),
@@ -431,13 +515,74 @@ async def test_another_credential_never_shares_a_session_or_its_cookies(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_identical_credentials_never_share_sessions_across_orgs_or_servers(monkeypatch):
+    from app.features.mcp.servers.services import mcp_remote
+
+    upstream = _Upstream()
+    _mock_upstream(monkeypatch, upstream)
+    scopes = [
+        {"organization_id": "org-a", "server_id": "mcp-a"},
+        {"organization_id": "org-b", "server_id": "mcp-a"},
+        {"organization_id": "org-a", "server_id": "mcp-b"},
+    ]
+    for scope in scopes + scopes:
+        await _scoped_call(mcp_remote, scope=scope)
+    assert upstream.methods() == [
+        "initialize",
+        "tools/call",
+        "initialize",
+        "tools/call",
+        "initialize",
+        "tools/call",
+        "tools/call",
+        "tools/call",
+        "tools/call",
+    ]
+    assert [sid for _token, method, sid, _cookie in upstream.seen if method == "tools/call"] == [
+        "s1-token",
+        "s2-token",
+        "s3-token",
+        "s1-token",
+        "s2-token",
+        "s3-token",
+    ]
+    assert len(mcp_remote._sessions) == 3
+
+
+@pytest.mark.asyncio
+async def test_authenticated_call_without_a_scope_keeps_no_session(monkeypatch):
+    from app.features.mcp.servers.services import mcp_remote
+
+    upstream = _Upstream()
+    _mock_upstream(monkeypatch, upstream)
+    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    assert upstream.methods() == ["initialize", "tools/call"] * 2
+    assert not mcp_remote._sessions
+
+
+@pytest.mark.asyncio
+async def test_forgetting_a_connection_scope_reopens_its_session(monkeypatch):
+    from app.features.mcp.servers.services import mcp_remote
+
+    upstream = _Upstream()
+    _mock_upstream(monkeypatch, upstream)
+    await _scoped_call(mcp_remote)
+    mcp_remote.forget_remote_sessions(**_SESSION_SCOPE)
+    upstream.seen.clear()
+    await _scoped_call(mcp_remote)
+    assert upstream.methods() == ["initialize", "tools/call"]
+    assert next(iter(mcp_remote._sessions.values())).session_id == "s2-token"
+
+
+@pytest.mark.asyncio
 async def test_no_credential_means_no_kept_session(monkeypatch):
     from app.features.mcp.servers.services import mcp_remote
 
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "")
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "")
+    await _scoped_call(mcp_remote, "")
+    await _scoped_call(mcp_remote, "")
     assert upstream.methods() == ["initialize", "tools/call"] * 2
     assert not mcp_remote._sessions
 
@@ -450,10 +595,10 @@ async def test_an_expired_session_is_reopened_and_the_call_sent_exactly_once_mor
 
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     upstream.sessions.clear()  # the server ended the session
     upstream.seen.clear()
-    assert "result" in await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    assert "result" in await _scoped_call(mcp_remote)
     assert [(method, sid) for _t, method, sid, _c in upstream.seen] == [
         ("tools/call", "s1-token"),  # 404: refused before it ran
         ("initialize", None),
@@ -472,7 +617,7 @@ async def test_an_expired_session_is_reopened_and_the_call_sent_exactly_once_mor
     upstream.sessions.clear()
     upstream.seen.clear()
     with pytest.raises(HTTPException) as caught:
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     # A 404 says the call did not run, so it is an ordinary failure, not an uncertain one.
     assert not isinstance(caught.value, mcp_remote.McpTimeout)
     assert upstream.methods() == ["tools/call", "initialize", "tools/call"]
@@ -487,7 +632,7 @@ async def test_a_400_naming_the_session_is_treated_like_404(monkeypatch):
 
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     upstream.sessions.clear()
     upstream.seen.clear()
 
@@ -500,7 +645,7 @@ async def test_a_400_naming_the_session_is_treated_like_404(monkeypatch):
         return response
 
     upstream.after = as_400
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     assert upstream.methods() == ["tools/call", "initialize", "tools/call"]
 
     # Any other 400 is an ordinary failure: no new session, no resend.
@@ -509,7 +654,7 @@ async def test_a_400_naming_the_session_is_treated_like_404(monkeypatch):
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     assert upstream.methods() == ["tools/call"]
 
     # A 400 that echoes the request's id was read, and maybe acted on, even if it talks about a
@@ -520,7 +665,7 @@ async def test_a_400_naming_the_session_is_treated_like_404(monkeypatch):
         json={"jsonrpc": "2.0", "id": __import__("json").loads(request.content)["id"], "error": {"code": -32000, "message": "Session expired"}},
     )
     with pytest.raises(HTTPException):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     assert upstream.methods().count("tools/call") == 1
 
 
@@ -533,7 +678,7 @@ async def test_a_tool_call_timeout_on_a_kept_session_is_uncertain_and_never_rese
 
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     upstream.seen.clear()
 
     def timeout(request):
@@ -541,7 +686,7 @@ async def test_a_tool_call_timeout_on_a_kept_session_is_uncertain_and_never_rese
 
     upstream.on_call = timeout
     with pytest.raises(mcp_remote.McpTimeout) as caught:
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     assert is_uncertain(caught.value)
     assert upstream.methods() == ["tools/call"]
     assert not mcp_remote._sessions
@@ -561,16 +706,16 @@ async def test_a_server_error_after_a_tool_call_is_never_resent(monkeypatch):
     for expected in (["initialize", "tools/call"], ["initialize", "tools/call"]):
         upstream.seen.clear()
         with pytest.raises(mcp_remote.McpOutcomeUnknown) as caught:
-            await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+            await _scoped_call(mcp_remote)
         assert is_uncertain(caught.value)
         assert upstream.methods() == expected
 
     upstream.on_call = None
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     upstream.seen.clear()
     upstream.on_call = lambda request: httpx.Response(500)
     with pytest.raises(mcp_remote.McpOutcomeUnknown):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     assert upstream.methods() == ["tools/call"]
 
 
@@ -582,11 +727,11 @@ async def test_a_401_on_a_kept_session_drops_it(monkeypatch):
 
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     upstream.seen.clear()
     upstream.on_call = lambda request: httpx.Response(401, headers={"www-authenticate": "Bearer"})
     with pytest.raises(mcp_remote.McpUnauthorized):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+        await _scoped_call(mcp_remote)
     assert upstream.methods() == ["tools/call"]
     assert not mcp_remote._sessions
 
@@ -599,11 +744,11 @@ async def test_a_session_older_than_the_max_age_is_reopened(monkeypatch):
     monkeypatch.setattr(mcp_remote, "_clock", lambda: now[0])
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     now[0] += mcp_remote.SESSION_MAX_AGE - 1
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     now[0] += 1
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "token")
+    await _scoped_call(mcp_remote)
     assert upstream.methods() == ["initialize", "tools/call", "tools/call", "initialize", "tools/call"]
 
 
@@ -615,12 +760,12 @@ async def test_kept_sessions_are_bounded(monkeypatch):
     upstream = _Upstream()
     _mock_upstream(monkeypatch, upstream)
     for token in ("a-token", "b-token", "a-token", "c-token"):
-        await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, token)
+        await _scoped_call(mcp_remote, token)
     assert len(mcp_remote._sessions) == 2
     upstream.seen.clear()
     # a was used more recently than b, so b was the one let go.
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "a-token")
-    await mcp_remote.call_remote_tool("https://mcp.notion.com/mcp", "t", {}, "b-token")
+    await _scoped_call(mcp_remote, "a-token")
+    await _scoped_call(mcp_remote, "b-token")
     assert upstream.methods() == ["tools/call", "initialize", "tools/call"]
 
 

@@ -25,3 +25,11 @@ description = "Fake API key in the endpoint-URL key test"
 condition = "AND"
 paths = ['''^tests/test_mcp_endpoint\.py$''']
 regexes = ['''^sk-live-1234567890$''']
+
+# Not test data: a keyword argument that follows a variable named `secret`, which the
+# generic-api-key rule reads as a credential. The line is in history as well as in the file.
+[[allowlists]]
+description = "expected_generation keyword argument after `secret` in the MCP connection refresh"
+condition = "AND"
+paths = ['''^app/features/mcp/servers/services/mcp_connect\.py$''']
+regexes = ['''^expected_generation=expected_generation$''']

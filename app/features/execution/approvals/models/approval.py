@@ -141,11 +141,7 @@ class Approval(Base):
     # Whether it was asked under rules that are still in force.
 
     def policy_changed(self, policy_id: str | None, policy_version: int | None) -> bool:
-        if self.policy_version is None:
-            return False
-        if policy_version != self.policy_version:
-            return True
-        return bool(self.policy_id and policy_id and policy_id != self.policy_id)
+        return (self.policy_id, self.policy_version) != (policy_id, policy_version)
 
     def approval_policy_changed(self, policy: ApprovalPolicy | None) -> bool:
         if policy is None or not policy.is_active:

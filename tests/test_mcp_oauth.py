@@ -504,6 +504,80 @@ def _notion_flow(monkeypatch, exchanged: list):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "nonce"),
+    [
+        ({"role": "viewer"}, "revoked-role-1"),
+        ({"status": "disabled"}, "disabled-user-1"),
+    ],
+)
+async def test_authority_changes_cancel_a_pending_sign_in_before_token_exchange(
+    client, monkeypatch, change, nonce
+):
+    from tests.test_org_hardening import _member
+
+    monkeypatch.delenv("PUBLIC_WS_URL", raising=False)
+    exchanged: list = []
+    _notion_flow(monkeypatch, exchanged)
+    await _member(client, f"backup-{nonce}@example.com", role="admin")
+    state = await _start_notion(client, nonce)
+    members = (await client.get("/org/members")).json()
+    initiator = next(member for member in members if member["email"] == "rick@example.com")
+
+    changed = await client.patch(f"/org/members/{initiator['id']}", json=change)
+    assert changed.status_code == 200, changed.text
+    page = await client.get("/mcp-servers/oauth/callback", params={"code": "code-1", "state": state})
+    assert "expired" in page.text
+    assert exchanged == []
+
+    from sqlalchemy import select
+
+    from app.db.database import get_session
+    from app.main import app
+    from app.models import McpOAuthPending
+
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        pending = await session.scalar(select(McpOAuthPending).where(McpOAuthPending.nonce == nonce))
+    finally:
+        await generator.aclose()
+    assert pending.status == "failed"
+    assert pending.reason == "access_revoked"
+    assert pending.verifier_ciphertext == "" and pending.client_secret_ciphertext == ""
+
+
+@pytest.mark.asyncio
+async def test_callback_rechecks_current_team_write_before_token_exchange(client, monkeypatch):
+    monkeypatch.delenv("PUBLIC_WS_URL", raising=False)
+    exchanged: list = []
+    _notion_flow(monkeypatch, exchanged)
+    state = await _start_notion(client, "recheck-team-write-1")
+
+    from sqlalchemy import select
+
+    from app.db.database import get_session
+    from app.main import app
+    from app.models import Employee, User
+
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        employee = await session.scalar(
+            select(Employee).join(User, User.id == Employee.user_id).where(User.email == "rick@example.com")
+        )
+        assert employee is not None
+        employee.permissions = {**employee.permissions, "team": "read"}
+        await session.commit()
+    finally:
+        await generator.aclose()
+
+    page = await client.get("/mcp-servers/oauth/callback", params={"code": "code-1", "state": state})
+    assert "access changed" in page.text.lower()
+    assert exchanged == []
+
+
+@pytest.mark.asyncio
 async def test_a_sign_in_link_opened_in_another_browser_stores_nothing(client, monkeypatch):
     # An admin starts a sign-in and sends the provider link to someone else. When that person
     # consents, their browser lacks the starting browser's cookie, so no token is stored.
@@ -599,7 +673,10 @@ async def test_two_calls_refreshing_at_once_present_the_refresh_token_once(clien
         generator = app.dependency_overrides[get_session]()
         session = await anext(generator)
         try:
-            return await module.mcp_oauth.authorization_for(session, await session.get(McpServer, "mcp_email"))
+            server = await session.get(McpServer, "mcp_email")
+            return await module.mcp_oauth.authorization_for(
+                session, server, expected_generation=server.connection_generation
+            )
         finally:
             await generator.aclose()
 
@@ -638,7 +715,15 @@ async def test_a_rotated_refresh_token_survives_a_request_that_fails_afterwards(
     try:
         await _expired_connection(session)
         server = await session.get(McpServer, "mcp_email")
-        assert await module.mcp_oauth.refresh_after_reject(session, server, "access-1") == "access-2"
+        assert (
+            await module.mcp_oauth.refresh_after_reject(
+                session,
+                server,
+                "access-1",
+                expected_generation=server.connection_generation,
+            )
+            == "access-2"
+        )
         # The request goes on to fail. The provider has already retired refresh-1.
         await session.rollback()
         session.expire_all()
@@ -646,7 +731,76 @@ async def test_a_rotated_refresh_token_survives_a_request_that_fails_afterwards(
         assert grant["refresh_token"] == "refresh-2"
         # A second caller that was refused the same old token takes the stored one; nothing is exchanged again.
         monkeypatch.setattr(module, "_token", None)
-        assert await module.mcp_oauth.refresh_after_reject(session, server, "access-1") == "access-2"
+        assert (
+            await module.mcp_oauth.refresh_after_reject(
+                session,
+                server,
+                "access-1",
+                expected_generation=server.connection_generation,
+            )
+            == "access-2"
+        )
+    finally:
+        await generator.aclose()
+
+
+async def test_refresh_result_cannot_overwrite_a_replaced_connection(client, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.db.database import get_session
+    from app.features.mcp.oauth.services import mcp_oauth as module
+    from app.features.mcp.servers.services import mcp_connect
+    from app.features.mcp.servers.services.mcp_grant import read_grant
+    from app.main import app
+    from app.models import McpServer
+
+    async def listed(_endpoint, _authorization="", **_kwargs):
+        return [
+            {
+                "name": "email.send",
+                "description": "Send",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
+
+    monkeypatch.setattr(mcp_connect, "list_remote_tools", listed)
+    generator = app.dependency_overrides[get_session]()
+    session = await anext(generator)
+    try:
+        await _expired_connection(session)
+        server = await session.get(McpServer, "mcp_email")
+        expected_generation = server.connection_generation
+
+        async def token(_url, _form):
+            replaced = await client.post(
+                "/mcp-servers",
+                json={
+                    "name": "Email",
+                    "endpoint": "https://mcp.notion.com/mcp",
+                    "authorization": "replacement-token",
+                },
+            )
+            assert replaced.status_code == 201, replaced.text
+            return {
+                "access_token": "stale-refresh-access",
+                "refresh_token": "stale-refresh-token",
+                "expires_in": 3600,
+            }
+
+        monkeypatch.setattr(module, "_token", token)
+        with pytest.raises(HTTPException) as changed:
+            await module.mcp_oauth.authorization_for(
+                session,
+                server,
+                expected_generation=expected_generation,
+            )
+        assert changed.value.status_code == 409
+
+        await session.refresh(server)
+        grant = await read_grant(session, server, fresh=True)
+        assert server.endpoint == "https://mcp.notion.com/mcp"
+        assert grant["access_token"] == "replacement-token"
+        assert grant["refresh_token"] == ""
     finally:
         await generator.aclose()
 

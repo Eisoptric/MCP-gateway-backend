@@ -511,7 +511,6 @@ These are known as of [0.1.0](CHANGELOG.md) and not yet fixed.
 ### Gateway
 
 - When a client reconnects, the stream it left behind is not told that the session closed. That stream ends when the client disconnects.
-- Two organizations that use exactly the same upstream credentials share one upstream MCP session, because upstream they are the same identity.
 - A new client takes a lock on the user's row while its agent is created. That lock has no timeout.
 
 ### Policies, approvals and audit

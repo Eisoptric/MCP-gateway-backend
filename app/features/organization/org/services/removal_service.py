@@ -112,6 +112,9 @@ class RemovalService:
         server = await session.get(McpServer, server_id)
         if server is None or server.organization_id != user.organization_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "MCP server not found")
+        from app.features.mcp.servers.services.mcp_remote import forget_remote_sessions
+
+        forget_remote_sessions(server.organization_id, server.id)
         await session.execute(
             delete(employee_mcp_servers).where(employee_mcp_servers.c.mcp_server_id == server.id)
         )
