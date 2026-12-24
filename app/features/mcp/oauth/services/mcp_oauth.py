@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.ids import as_utc, new_id, utcnow
-from app.models import McpOAuthPending, McpServer, User
+from app.models import Employee, McpOAuthPending, McpServer, Organization, User
 from app.features.identity.auth.services.auth_service import hash_token
 from app.features.execution.activity.services.audit_service import audit_service
 from app.features.credentials.vault.services.credential_service import open_secret, seal
@@ -31,6 +31,8 @@ from app.features.mcp.servers.services import mcp_endpoint as _endpoint_checks
 from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_endpoint
 from app.features.mcp.servers.services.mcp_remote import McpUnauthorized, list_remote_tools
 from app.features.identity.oauth.services.oauth_service import pkce_s256
+from app.features.organization.org.services.access import allows
+from app.features.organization.org.services.accounts import suspended
 
 PENDING_TTL = timedelta(minutes=15)
 # How long a finished sign-in's outcome stays readable after its deadline.
@@ -592,6 +594,58 @@ class McpOAuth:
             "expires_at": _aware(found.expires_at),
         }
 
+    async def _cancel_pending(self, session: AsyncSession, *conditions) -> None:
+        """End unfinished flows in the authority-changing transaction.
+
+        Updating claimed rows also makes revocation wait for an in-flight callback's transaction,
+        so revoked authority cannot commit while that callback can still mutate the connection.
+        """
+        await session.execute(
+            update(McpOAuthPending)
+            .where(*conditions, McpOAuthPending.status.in_(("pending", "claimed")))
+            .values(
+                status="failed",
+                reason="access_revoked",
+                message=_ACCESS_REVOKED,
+                finished_at=utcnow(),
+                verifier_ciphertext="",
+                client_secret_ciphertext="",
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    async def cancel_pending_for_user(self, session: AsyncSession, user_id: str) -> None:
+        await self._cancel_pending(session, McpOAuthPending.user_id == user_id)
+
+    async def cancel_pending_for_organization(self, session: AsyncSession, organization_id: str) -> None:
+        await self._cancel_pending(session, McpOAuthPending.organization_id == organization_id)
+
+    async def _current_team_writer(self, session: AsyncSession, pending: McpOAuthPending) -> User | None:
+        """Reload the initiating principal and require the same authority as OAuth start."""
+        row = (
+            await session.execute(
+                select(User, Employee, Organization)
+                .join(Employee, Employee.user_id == User.id)
+                .join(Organization, Organization.id == User.organization_id)
+                .where(
+                    User.id == pending.user_id,
+                    User.organization_id == pending.organization_id,
+                    Employee.organization_id == pending.organization_id,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        user, employee, organization = row
+        if user.status != "active" or employee.status != "active":
+            return None
+        if suspended(organization) and not user.is_platform_admin:
+            return None
+        if not allows(employee.permissions, "team", "write"):
+            return None
+        return user
+
     async def _settle(self, session: AsyncSession, pending_id: str, outcome: str, reason: str = "", message: str = "") -> None:
         """Record how the sign-in ended and drop the secrets it no longer needs."""
         await session.execute(
@@ -673,6 +727,8 @@ class McpOAuth:
             return await self._fail(
                 session, pending.id, nonce, "no_code", "The MCP provider did not return an authorization code."
             )
+        if await self._current_team_writer(session, pending) is None:
+            return await self._fail(session, pending.id, nonce, "access_revoked", _ACCESS_REVOKED)
         from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
 
         try:
@@ -691,9 +747,9 @@ class McpOAuth:
         try:
             from app.features.mcp.servers.services.mcp_connect import mcp_connect_service
 
-            user = await session.get(User, pending.user_id)
+            user = await self._current_team_writer(session, pending)
             if user is None:
-                return await self._fail(session, pending.id, nonce, "expired", _EXPIRED)
+                return await self._fail(session, pending.id, nonce, "access_revoked", _ACCESS_REVOKED)
             server = await mcp_connect_service.connect(
                 session,
                 user,
@@ -847,6 +903,7 @@ class McpOAuth:
 
 _EXPIRED = "This sign-in expired. Close the window and connect again."
 _ANOTHER_BROWSER = "This sign-in was started in another browser. Start it again from the Eisoptric console."
+_ACCESS_REVOKED = "Your access changed before this sign-in finished. Ask an administrator to start it again."
 _ERROR_CODE = re.compile(r"^[a-z_]{1,48}$")
 
 

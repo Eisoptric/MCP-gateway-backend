@@ -407,6 +407,8 @@ class MemberService:
         if role is not None or permissions is not None or status is not None:
             await self._lock_org_employees(session, org_id)
         employee = await self.require_org_member(session, org_id, employee_id)
+        previous_role = employee.role
+        previous_status = employee.status
         previous_perms = dict(employee.permissions or {})
         previous_agents = {agent.id for agent in employee.agents}
         previous_mcp = {server.id for server in employee.mcp_servers}
@@ -473,6 +475,15 @@ class MemberService:
             assigned = {agent.id for agent in employee.agents}
             employee.agent_edit_ids = [agent_id for agent_id in agent_edit_ids if agent_id in assigned]
         await session.flush()
+        authority_changed = (
+            previous_role != next_role
+            or previous_perms != next_perms
+            or previous_status != next_status
+        )
+        if authority_changed and employee.user_id:
+            from app.features.mcp.oauth.services.mcp_oauth import mcp_oauth
+
+            await mcp_oauth.cancel_pending_for_user(session, employee.user_id)
         reduced = (
             access_reduced(previous_perms, next_perms)
             or next_status == "disabled"
