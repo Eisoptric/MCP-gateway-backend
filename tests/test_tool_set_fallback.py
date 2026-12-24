@@ -92,6 +92,61 @@ async def test_without_a_policy_the_tool_set_allows_or_holds_for_approval(client
     assert TOOL_SET_ALLOW in reasons and TOOL_SET_APPROVAL in reasons, reasons
 
 
+async def _activate_two_person_policy(client, tool_name):
+    approval_policy = await client.post(
+        "/org/approval-policies", json={"name": "Two reviewers", "required_count": 2}
+    )
+    assert approval_policy.status_code == 201, approval_policy.text
+    created = await client.post(
+        "/policies",
+        json={
+            "name": "Review destructive notes",
+            "rules": [
+                {
+                    "tool": tool_name,
+                    "condition": "true",
+                    "decision": "approval_required",
+                    "approval_policy_id": approval_policy.json()["id"],
+                }
+            ],
+        },
+    )
+    await activate_created(client, created)
+
+
+async def test_fallback_request_is_invalidated_when_a_stricter_policy_precedes_the_vote(
+    client, monkeypatch, default_deny
+):
+    access, _set_id, _ids, sent = await _setup(client, monkeypatch, {"notes.delete": True})
+    held = await _call(client, access, "notes.delete")
+    approval_id = held["error"]["data"]["approval_id"]
+
+    await _activate_two_person_policy(client, "notes.delete")
+
+    approved = await client.post(f"/approvals/{approval_id}/approve")
+    assert approved.status_code == 409, approved.text
+    assert (await client.get(f"/approvals/{approval_id}")).json()["status"] == "invalidated"
+    assert sent == []
+
+
+async def test_approved_fallback_request_is_invalidated_before_stricter_policy_execution(
+    client, monkeypatch, default_deny
+):
+    access, _set_id, _ids, sent = await _setup(client, monkeypatch, {"notes.delete": True})
+    held = await _call(client, access, "notes.delete")
+    approval_id = held["error"]["data"]["approval_id"]
+    assert (await client.post(f"/approvals/{approval_id}/approve")).status_code == 200
+
+    await _activate_two_person_policy(client, "notes.delete")
+
+    resumed = await _call(
+        client, access, "notes.delete", run_id=held["error"]["data"]["gatewayRunId"]
+    )
+    assert resumed["error"]["data"]["status"] == "invalidated", resumed
+    assert (await client.get(f"/approvals/{approval_id}")).json()["status"] == "invalidated"
+    assert sent == []
+
+
 async def test_a_policy_rule_for_the_tool_still_decides(client, monkeypatch, default_deny):
     access, _set_id, _ids, sent = await _setup(client, monkeypatch, {"notes.read": False})
     created = await client.post(
