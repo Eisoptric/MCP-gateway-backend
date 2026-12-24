@@ -14,7 +14,11 @@ from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_end
 from app.features.credentials.vault.services.pq_crypto import SecretNeedsReconnect
 from app.features.mcp.servers.services.mcp_hosts import organization_hosts
 from app.features.mcp.servers.services.mcp_grant import McpGrantGenerationMismatch, read_grant, write_grant
-from app.features.mcp.servers.services.mcp_remote import McpUnauthorized, list_remote_tools
+from app.features.mcp.servers.services.mcp_remote import (
+    McpUnauthorized,
+    forget_remote_sessions,
+    list_remote_tools,
+)
 
 
 def _slug(value: str) -> str:
@@ -73,6 +77,7 @@ class McpConnectService:
         )
         expected_generation = existing.connection_generation if existing is not None else ""
         endpoint_changed = existing is not None and existing.endpoint.strip() != url
+        server_id = existing.id if existing is not None else new_id("mcp")
         token = ""
         if authorization is not None:
             token = authorization.strip()
@@ -83,15 +88,23 @@ class McpConnectService:
                 raise HTTPException(status.HTTP_409_CONFLICT, "This connection needs to be signed in again") from exc
             except McpGrantGenerationMismatch as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, "MCP connection changed; try again") from exc
+        if existing is not None and (endpoint_changed or authorization is not None):
+            forget_remote_sessions(user.organization_id, server_id)
         try:
-            discovered = await list_remote_tools(url, token, extra_hosts=approved)
+            discovered = await list_remote_tools(
+                url,
+                token,
+                organization_id=user.organization_id,
+                server_id=server_id,
+                extra_hosts=approved,
+            )
         except McpUnauthorized as exc:
             if authorization and authorization.strip():
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Access token was rejected") from exc
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "This MCP server requires sign-in") from exc
         if existing is None:
             server = McpServer(
-                id=new_id("mcp"),
+                id=server_id,
                 organization_id=user.organization_id,
                 name=label,
                 endpoint=url,
@@ -148,7 +161,13 @@ class McpConnectService:
 
         secret = await mcp_oauth.authorization_for(session, server, expected_generation=expected_generation)
         try:
-            discovered = await list_remote_tools(url, secret, extra_hosts=approved)
+            discovered = await list_remote_tools(
+                url,
+                secret,
+                organization_id=server.organization_id,
+                server_id=server.id,
+                extra_hosts=approved,
+            )
         except McpUnauthorized:
             secret = await mcp_oauth.refresh_after_reject(
                 session, server, secret, expected_generation=expected_generation
@@ -156,7 +175,13 @@ class McpConnectService:
             if not secret:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Access token was rejected") from None
             try:
-                discovered = await list_remote_tools(url, secret, extra_hosts=approved)
+                discovered = await list_remote_tools(
+                    url,
+                    secret,
+                    organization_id=server.organization_id,
+                    server_id=server.id,
+                    extra_hosts=approved,
+                )
             except McpUnauthorized as exc:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Access token was rejected") from exc
         await self._lock_generation(session, server, expected_generation)
