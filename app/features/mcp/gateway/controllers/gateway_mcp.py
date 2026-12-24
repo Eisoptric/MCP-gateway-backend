@@ -12,7 +12,7 @@ from app.models import Organization, User
 from app.features.identity.oauth.services.oauth_service import oauth_service
 from app.features.organization.org.services.accounts import profile_identity, suspended
 from app.features.mcp.gateway.services.mcp_sessions import mcp_sessions
-from app.features.mcp.gateway.services.gateway_mcp import rpc_error, gateway_mcp
+from app.features.mcp.gateway.services.gateway_mcp import agent_mismatch, rpc_error, gateway_mcp
 
 router = APIRouter(tags=["gateway-mcp"])
 
@@ -35,7 +35,7 @@ def _http_origin(request: Request) -> str:
     return origin
 
 
-async def _caller(request: Request, session: SessionDep) -> tuple[User, str, str]:
+async def _caller(request: Request, session: SessionDep) -> tuple[User, str, str, str, str]:
     origin = _http_origin(request)
     header = request.headers.get("authorization", "")
     token = header[7:].strip() if header.lower().startswith("bearer ") else ""
@@ -44,7 +44,7 @@ async def _caller(request: Request, session: SessionDep) -> tuple[User, str, str
     oauth_user = await oauth_service.user_from_access_token(session, token)
     if oauth_user is None:
         raise _unauthorized(origin)
-    user, client_name, client_id = oauth_user
+    user, client_name, client_id, access_id, agent_id = oauth_user
     if not client_id:
         raise _unauthorized(origin)
     org = user.organization or await session.get(Organization, user.organization_id)
@@ -52,7 +52,7 @@ async def _caller(request: Request, session: SessionDep) -> tuple[User, str, str
         raise HTTPException(status.HTTP_403_FORBIDDEN, "MCP Gateway is unavailable")
     if suspended(org):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Organization is suspended")
-    return user, client_name, client_id
+    return user, client_name, client_id, access_id, agent_id
 
 
 MAX_MCP_BODY_BYTES = 256 * 1024
@@ -77,7 +77,7 @@ async def _read_capped(request: Request) -> bytes | None:
 @router.post("/mcp")
 async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONResponse:
     try:
-        user, client_name, client_id = await _caller(request, session)
+        user, client_name, client_id, access_id, bound_agent_id = await _caller(request, session)
     except HTTPException:
         raise
     org = user.organization or await session.get(Organization, user.organization_id)
@@ -110,11 +110,13 @@ async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONRes
         return JSONResponse(rpc_error(message.get("id", 1), -32000, "Profile does not match"))
     method = str(message.get("method") or "")
     incoming = (request.headers.get("mcp-session-id") or "").strip()
+    mcp_record = None
     if method == "initialize":
         # Session ids are issued here only. A client cannot pick one, or reuse another caller's.
         session_id = secrets.token_urlsafe(18)
     elif incoming:
-        if await mcp_sessions.get(incoming, user.id, client_id) is None:
+        mcp_record = await mcp_sessions.get(incoming, user.id, client_id)
+        if mcp_record is None:
             return JSONResponse(
                 rpc_error(message.get("id", 1), -32000, "Session not found. Send initialize to start a new session."),
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -122,10 +124,19 @@ async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONRes
         session_id = incoming
     else:
         session_id = ""
+    requested_agent_id = (request.headers.get("x-eisoptric-agent-id") or "").strip()
+    session_agent_id = mcp_record.agent_id if mcp_record is not None else ""
+    if bound_agent_id and session_agent_id and bound_agent_id != session_agent_id:
+        return JSONResponse(agent_mismatch(message.get("id", 1)))
+    authorized_agent_id = bound_agent_id or session_agent_id
+    if requested_agent_id and authorized_agent_id and requested_agent_id != authorized_agent_id:
+        return JSONResponse(agent_mismatch(message.get("id", 1)))
     body = await gateway_mcp.handle(
         session,
         user,
-        agent_id=request.headers.get("x-eisoptric-agent-id", ""),
+        access_id=access_id,
+        agent_id=authorized_agent_id or requested_agent_id,
+        bound_agent_id=bound_agent_id,
         profile_id=presented or expected,
         client_name=client_name,
         client_id=client_id,
@@ -139,11 +150,16 @@ async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONRes
 
 @router.get("/mcp")
 async def gateway_mcp_listen(request: Request, session: SessionDep) -> StreamingResponse:
-    user, _client_name, client_id = await _caller(request, session)
+    user, _client_name, client_id, access_id, bound_agent_id = await _caller(request, session)
     session_id = (request.headers.get("mcp-session-id") or "").strip()
     record = await mcp_sessions.get(session_id, user.id, client_id)
     if record is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "MCP session not found")
+    if record.agent_id:
+        if bound_agent_id and bound_agent_id != record.agent_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "MCP session not found")
+        if not bound_agent_id and not await oauth_service.bind_access_agent(session, access_id, record.agent_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "MCP session not found")
     stream, queue = mcp_sessions.listen(record)
     # The stream can stay open for minutes and never touches the database again. Give the
     # connection back now; otherwise a handful of listening agents would hold the whole pool.

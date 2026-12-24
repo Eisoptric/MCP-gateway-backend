@@ -227,6 +227,21 @@ class _SharedStore:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True], ids=["in-memory", "shared"])
+async def test_an_established_session_cannot_be_rebound_to_another_agent(shared):
+    from app.features.mcp.gateway.services.mcp_sessions import McpSessionHub
+
+    hub = McpSessionHub()
+    if shared:
+        hub._store = _SharedStore(hub)
+    record = await hub.open("s1", "user_1", "agent_1", "client_1")
+
+    assert await hub.bind("s1", "user_1", "agent_1", "client_1") is record
+    assert await hub.bind("s1", "user_1", "agent_2", "client_1") is None
+    assert (await hub.get("s1", "user_1", "client_1")).agent_id == "agent_1"
+
+
+@pytest.mark.asyncio
 async def test_an_old_stream_ending_does_not_detach_the_new_one():
     from app.features.mcp.gateway.services.mcp_sessions import LIST_CHANGED, McpSessionHub
 
@@ -326,6 +341,81 @@ def _gateway_agents(agents: list[dict]) -> list[dict]:
 
 
 @pytest.mark.asyncio
+async def test_each_oauth_token_is_confined_to_its_first_agent_and_session(client):
+    restricted = await oauth_tokens(client, "Claude")
+    privileged = await oauth_tokens(client, "Claude")
+    assert restricted[2] == privileged[2]
+
+    restricted_open = await _initialize(client, restricted[0], "Restricted")
+    privileged_open = await _initialize(client, privileged[0], "Privileged")
+    assert "result" in restricted_open.json() and "result" in privileged_open.json()
+    agents = _gateway_agents((await client.get("/agents")).json())
+    restricted_id = next(item["id"] for item in agents if item["name"] == "Restricted")
+    privileged_id = next(item["id"] for item in agents if item["name"] == "Privileged")
+
+    switched = await client.post(
+        "/mcp",
+        headers={
+            "Authorization": f"Bearer {restricted[0]}",
+            "X-Eisoptric-Agent-Id": privileged_id,
+        },
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    )
+    assert switched.json()["error"]["data"]["reason"] == "AGENT_MISMATCH"
+
+    stolen_session = await client.post(
+        "/mcp",
+        headers={
+            "Authorization": f"Bearer {privileged[0]}",
+            "Mcp-Session-Id": restricted_open.headers["mcp-session-id"],
+        },
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+    )
+    assert stolen_session.json()["error"]["data"]["reason"] == "AGENT_MISMATCH"
+
+    ordinary = await client.post(
+        "/mcp",
+        headers={
+            "Authorization": f"Bearer {restricted[0]}",
+            "Mcp-Session-Id": restricted_open.headers["mcp-session-id"],
+        },
+        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+    )
+    assert "result" in ordinary.json()
+    assert restricted_id != privileged_id
+
+
+@pytest.mark.asyncio
+async def test_refresh_carries_the_agent_binding(client):
+    first = await oauth_tokens(client, "Claude")
+    sibling = await oauth_tokens(client, "Claude")
+    assert (await _initialize(client, first[0], "First")).status_code == 200
+    assert (await _initialize(client, sibling[0], "Sibling")).status_code == 200
+    sibling_id = next(
+        item["id"] for item in _gateway_agents((await client.get("/agents")).json()) if item["name"] == "Sibling"
+    )
+
+    refreshed = await client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": first[1], "client_id": first[2]},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    access = refreshed.json()["access_token"]
+    switched = await client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {access}", "X-Eisoptric-Agent-Id": sibling_id},
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    )
+    assert switched.json()["error"]["data"]["reason"] == "AGENT_MISMATCH"
+    ordinary = await client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {access}"},
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+    )
+    assert "result" in ordinary.json()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("other_name", "refused"),
     [("Codex", True), ("Cursor", False)],
@@ -336,6 +426,9 @@ async def test_initializes_at_once_cannot_pass_the_agent_limit(client, monkeypat
 
     access, _refresh, _client_id = await oauth_tokens(client, "Claude")
     assert (await _initialize(client, access, "Claude")).status_code == 200
+    inner_access, _refresh, inner_client_id = await oauth_tokens(client, "Claude")
+    outer_access, _refresh, outer_client_id = await oauth_tokens(client, "Claude")
+    assert inner_client_id == outer_client_id == _client_id
     monkeypatch.setattr(service, "MAX_AGENTS_PER_USER", 2)
 
     real = service.GatewayMcp._lock_user
@@ -346,11 +439,11 @@ async def test_initializes_at_once_cannot_pass_the_agent_limit(client, monkeypat
             inner.append(None)
             # Another initialize found no agent too, took the lock first and committed its
             # agent; this one waited on the user's row until then.
-            inner[0] = await _initialize(client, access, other_name)
+            inner[0] = await _initialize(client, inner_access, other_name)
         return await real(self, *args)
 
     monkeypatch.setattr(service.GatewayMcp, "_lock_user", raced)
-    outer = await _initialize(client, access, "Cursor")
+    outer = await _initialize(client, outer_access, "Cursor")
 
     assert inner[0].status_code == 200 and "result" in inner[0].json(), inner[0].text
     agents = _gateway_agents((await client.get("/agents")).json())

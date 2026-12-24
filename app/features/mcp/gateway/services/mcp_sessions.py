@@ -87,35 +87,10 @@ class McpSessionHub:
         return self._attach(session_id, user_id, agent_id, client_id)
 
     async def bind(self, session_id: str, user_id: str, agent_id: str, client_id: str) -> McpSession | None:
-        """Point an existing session at the agent it now serves. Unknown or foreign ids are ignored."""
+        """Return a session only when it is already bound to this agent."""
         record = await self.get(session_id, user_id, client_id)
-        if record is None:
+        if record is None or record.agent_id != agent_id:
             return None
-        if record.agent_id == agent_id:
-            return record
-        record.agent_id = agent_id
-        if self._store is None:
-            self._evict_local(session_id, agent_id, client_id)
-            return record
-        await self._store.set(
-            f"gateway:mcp:session:{session_id}",
-            self._record(session_id, user_id, agent_id, client_id),
-            ex=SESSION_TTL,
-            xx=True,
-        )
-        await self._claim_owner(session_id, agent_id, client_id)
-        await self._store.publish(
-            CHANNEL,
-            json.dumps(
-                {
-                    "kind": "bind",
-                    "session_id": session_id,
-                    "user_id": user_id,
-                    "agent_id": agent_id,
-                    "client_id": client_id,
-                }
-            ),
-        )
         return record
 
     @staticmethod
@@ -222,9 +197,12 @@ class McpSessionHub:
         existing = self._items.get(session_id)
         if existing is not None:
             # Another caller's record keeps its owner.
-            if existing.user_id != user_id or existing.client_id != client_id:
+            if (
+                existing.user_id != user_id
+                or existing.client_id != client_id
+                or existing.agent_id != agent_id
+            ):
                 return None
-            existing.agent_id = agent_id
             return existing
         record = McpSession(
             session_id=session_id,
@@ -267,9 +245,13 @@ class McpSessionHub:
 
     def _bind_local(self, session_id: str, user_id: str, agent_id: str, client_id: str) -> None:
         record = self._items.get(session_id)
-        if record is None or record.user_id != user_id or record.client_id != client_id:
+        if (
+            record is None
+            or record.user_id != user_id
+            or record.client_id != client_id
+            or record.agent_id != agent_id
+        ):
             return
-        record.agent_id = agent_id
         record.touched = time.monotonic()
 
     def _notify_local(self, agent_ids: list[str]) -> None:

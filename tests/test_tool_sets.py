@@ -209,7 +209,7 @@ async def test_mapped_tool_set_is_what_gateway_mcp_exposes(client, monkeypatch):
         json={"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}},
         headers={"Authorization": f"Bearer {access}", "X-Eisoptric-Agent-Id": "agent_unmapped"},
     )
-    assert other.json()["error"]["message"] == "Unknown agent"
+    assert other.json()["error"]["data"]["reason"] == "AGENT_MISMATCH"
 
     stranger = await oauth_access(client, "Stranger")
     stolen = await client.post(

@@ -196,12 +196,16 @@ class OAuthService:
         )
         if claimed.rowcount != 1:
             return None
+        # The access token may have been bound after this refresh request loaded it but before
+        # the conditional revoke won the row lock. Carry the committed binding, not stale state.
+        await session.refresh(current, attribute_names=["agent_id"])
         return await self._issue_tokens(
             session,
             client_id=client_id,
             user_id=current.user_id,
             grant_id=current.grant_id,
             family_started_at=started,
+            agent_id=current.agent_id,
         )
 
     async def _revoke_grant_tokens(self, session: AsyncSession, grant_id: str) -> None:
@@ -254,7 +258,7 @@ class OAuthService:
         self,
         session: AsyncSession,
         token: str,
-    ) -> tuple[User, str, str] | None:
+    ) -> tuple[User, str, str, str, str] | None:
         if not token.startswith("sat_oa_"):
             return None
         result = await session.execute(
@@ -270,7 +274,29 @@ class OAuthService:
         if user is None or user.status != "active":
             return None
         client = await session.get(OAuthClient, record.client_id)
-        return user, (client.name if client is not None else "Agent"), record.client_id
+        return (
+            user,
+            client.name if client is not None else "Agent",
+            record.client_id,
+            record.id,
+            record.agent_id or "",
+        )
+
+    async def bind_access_agent(self, session: AsyncSession, access_id: str, agent_id: str) -> bool:
+        """Bind one active access-token family to its first agent, or confirm that binding."""
+        if not access_id or not agent_id:
+            return False
+        claimed = await session.execute(
+            update(OAuthAccess)
+            .where(
+                OAuthAccess.id == access_id,
+                OAuthAccess.revoked_at.is_(None),
+                OAuthAccess.agent_id.is_(None) | (OAuthAccess.agent_id == agent_id),
+            )
+            .values(agent_id=agent_id)
+            .execution_options(synchronize_session=False)
+        )
+        return claimed.rowcount == 1
 
     async def _issue_tokens(
         self,
@@ -280,6 +306,7 @@ class OAuthService:
         user_id: str,
         grant_id: str | None,
         family_started_at: datetime,
+        agent_id: str | None = None,
     ) -> tuple[str, str, int]:
         access = "sat_oa_" + secrets.token_urlsafe(32)
         refresh = "sat_or_" + secrets.token_urlsafe(32)
@@ -293,6 +320,7 @@ class OAuthService:
                 refresh_hash=hash_token(refresh),
                 client_id=client_id,
                 user_id=user_id,
+                agent_id=agent_id,
                 expires_at=expires_at,
                 refresh_expires_at=min(now + REFRESH_TTL, family_ends),
                 grant_id=grant_id,

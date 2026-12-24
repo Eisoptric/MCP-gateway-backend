@@ -47,6 +47,9 @@ class OAuthAccess(Base):
     refresh_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     client_id: Mapped[str] = mapped_column(ForeignKey("oauth_clients.id"), nullable=False, index=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    # Bound on first MCP use and carried through refreshes. This is deliberately not a foreign
+    # key: deleting an agent must not let the same token family select a different one.
+    agent_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     refresh_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

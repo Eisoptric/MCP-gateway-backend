@@ -65,13 +65,24 @@ _STARTED_REPLY = {
 LAST_SEEN_EVERY_SECONDS = 30
 
 
+def agent_mismatch(request_id: Any) -> dict[str, Any]:
+    return rpc_error(
+        request_id,
+        -32000,
+        "Agent does not match OAuth authorization",
+        {"reason": "AGENT_MISMATCH"},
+    )
+
+
 class GatewayMcp(ClientAgentMixin):
     async def handle(
         self,
         session: AsyncSession,
         user: User,
         *,
+        access_id: str,
         agent_id: str,
+        bound_agent_id: str = "",
         message: dict[str, Any],
         profile_id: str = "",
         client_name: str = "",
@@ -100,6 +111,15 @@ class GatewayMcp(ClientAgentMixin):
             if refused:
                 return rpc_error(request_id, -32000, refused, {"reason": "AGENT_LIMIT"})
             agent = await self._client_for_call(session, user, "", profile_id, client_name, client_id)
+        owned = agent if agent is not None and self._owns(agent, user, client_id) else None
+        if owned is not None:
+            if bound_agent_id and bound_agent_id != owned.id:
+                return agent_mismatch(request_id)
+            if not bound_agent_id:
+                from app.features.identity.oauth.services.oauth_service import oauth_service
+
+                if not await oauth_service.bind_access_agent(session, access_id, owned.id):
+                    return agent_mismatch(request_id)
         if agent is not None and str((agent.settings or {}).get("origin") or "") == "gateway_mcp":
             # "Connected" in the console means seen in the last two minutes, so one write every
             # half minute is enough. Writing on every call made each call update the agent row.
@@ -110,12 +130,12 @@ class GatewayMcp(ClientAgentMixin):
             if seen is None or (now - seen).total_seconds() >= LAST_SEEN_EVERY_SECONDS:
                 agent.last_seen_at = now
                 await session.flush()
-        owned = agent if agent is not None and self._owns(agent, user, client_id) else None
         if mcp_session_id and method == "initialize":
             # The controller issued this id for this initialize; nothing else creates a session record.
             await mcp_sessions.open(mcp_session_id, user.id, owned.id if owned is not None else "", client_id)
         elif mcp_session_id and owned is not None:
-            await mcp_sessions.bind(mcp_session_id, user.id, owned.id, client_id)
+            if await mcp_sessions.bind(mcp_session_id, user.id, owned.id, client_id) is None:
+                return agent_mismatch(request_id)
         if method == "initialize":
             return rpc_result(
                 request_id,
