@@ -778,7 +778,15 @@ class GatewayMcp(ClientAgentMixin):
         # What is committed here is the record that the call was requested and a refreshed token.
         await session.commit()
         try:
-            return await call_remote_tool(endpoint, upstream, arguments, secret, extra_hosts=approved)
+            return await call_remote_tool(
+                endpoint,
+                upstream,
+                arguments,
+                secret,
+                organization_id=tool.organization_id,
+                server_id=server.id if server is not None else "",
+                extra_hosts=approved,
+            )
         except McpNotSent as exc:
             if claimed:
                 raise NotSent() from exc
@@ -789,7 +797,15 @@ class GatewayMcp(ClientAgentMixin):
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, "MCP server returned HTTP 401") from None
             await session.commit()
             try:
-                return await call_remote_tool(endpoint, upstream, arguments, secret, extra_hosts=approved)
+                return await call_remote_tool(
+                    endpoint,
+                    upstream,
+                    arguments,
+                    secret,
+                    organization_id=tool.organization_id,
+                    server_id=server.id if server is not None else "",
+                    extra_hosts=approved,
+                )
             except McpNotSent as exc:
                 if claimed:
                     raise NotSent() from exc

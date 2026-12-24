@@ -29,7 +29,11 @@ from app.features.mcp.oauth.services.mcp_oauth_page import render_oauth_callback
 from app.features.mcp.servers.services.mcp_grant import read_grant, write_grant
 from app.features.mcp.servers.services import mcp_endpoint as _endpoint_checks
 from app.features.mcp.servers.services.mcp_endpoint import async_require_mcp_endpoint
-from app.features.mcp.servers.services.mcp_remote import McpUnauthorized, list_remote_tools
+from app.features.mcp.servers.services.mcp_remote import (
+    McpUnauthorized,
+    forget_remote_sessions,
+    list_remote_tools,
+)
 from app.features.identity.oauth.services.oauth_service import pkce_s256
 
 PENDING_TTL = timedelta(minutes=15)
@@ -828,6 +832,7 @@ class McpOAuth:
         grant["access_token"] = access
         server.token_expires_at = _expires_at(token)
         await write_grant(session, server, grant)
+        forget_remote_sessions(server.organization_id, server.id)
         await session.commit()
         return access
 

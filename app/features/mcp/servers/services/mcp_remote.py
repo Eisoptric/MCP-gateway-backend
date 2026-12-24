@@ -413,10 +413,12 @@ class _Session:
     created: float
 
 
-# Upstream sessions by (host, digest of pinned URL, host and credential). Only the exact credential
-# that opened a session may use it, so organizations never share a session, its id or its cookies.
-# The URL is part of the digest rather than kept in clear because SEC-API keys travel in its query.
-_sessions: OrderedDict[tuple[str, str], _Session] = OrderedDict()
+# Upstream sessions by organization, connection, host and a digest of the pinned URL, host and
+# credential. A credential identifies the upstream principal, not the gateway tenant or connection,
+# so it must never be the isolation boundary for session ids or cookies. The URL is part of the
+# digest rather than kept in clear because SEC-API keys travel in its query.
+_SessionKey = tuple[str, str, str, str]
+_sessions: OrderedDict[_SessionKey, _Session] = OrderedDict()
 MAX_SESSIONS = 1024
 SESSION_MAX_AGE = 600.0  # seconds; after this initialize is sent again
 _clock = time.monotonic
@@ -437,12 +439,21 @@ _MISSING_SESSION = re.compile(
 )
 
 
-def _session_key(request_url: str, host: str, header_auth: str) -> tuple[str, str]:
+def _session_key(
+    organization_id: str, server_id: str, request_url: str, host: str, header_auth: str
+) -> _SessionKey:
     digest = hashlib.sha256("\0".join((request_url, host, header_auth)).encode()).hexdigest()
-    return host, digest
+    return organization_id, server_id, host, digest
 
 
-def _cached_session(key: tuple[str, str]) -> _Session | None:
+def forget_remote_sessions(organization_id: str, server_id: str) -> None:
+    """Forget retained transport state for one tenant's MCP connection."""
+    for key in tuple(_sessions):
+        if key[:2] == (organization_id, server_id):
+            _sessions.pop(key, None)
+
+
+def _cached_session(key: _SessionKey) -> _Session | None:
     entry = _sessions.get(key)
     if entry is None:
         return None
@@ -453,14 +464,14 @@ def _cached_session(key: tuple[str, str]) -> _Session | None:
     return entry
 
 
-def _remember(key: tuple[str, str], entry: _Session) -> None:
+def _remember(key: _SessionKey, entry: _Session) -> None:
     _sessions[key] = entry
     _sessions.move_to_end(key)
     while len(_sessions) > MAX_SESSIONS:
         _sessions.popitem(last=False)
 
 
-def _forget(key: tuple[str, str], entry: _Session) -> None:
+def _forget(key: _SessionKey, entry: _Session) -> None:
     # Only the entry this call used: a concurrent call may already have stored a newer one.
     if _sessions.get(key) is entry:
         del _sessions[key]
@@ -538,6 +549,8 @@ async def _session_request(
     params: dict[str, Any],
     *,
     timeout: float,  # noqa: ASYNC109
+    organization_id: str = "",
+    server_id: str = "",
     extra_hosts: Collection[str] = (),
 ) -> tuple[str, httpx.Response]:
     """Send one request in an upstream session, reusing a kept one when there is one.
@@ -546,9 +559,13 @@ async def _session_request(
     """
     url, request_url, header_auth, host = await asyncio.to_thread(_target, endpoint, authorization, extra_hosts)
     client = _client_for(host)
-    # Without a credential nothing tells one organization's calls from another's, so each call
-    # gets its own session, as before sessions were kept.
-    key = _session_key(request_url, host, header_auth) if authorization.strip() else None
+    # Retain state only when the caller supplies both sides of the gateway isolation boundary.
+    # Unauthenticated probes and legacy callers still work, but get a one-shot session.
+    key = (
+        _session_key(organization_id, server_id, request_url, host, header_auth)
+        if authorization.strip() and organization_id and server_id
+        else None
+    )
     cached = _cached_session(key) if key else None
     if cached is not None:
         try:
@@ -594,10 +611,24 @@ def _target(endpoint: str, authorization: str, extra_hosts: Collection[str] = ()
 
 
 async def list_remote_tools(
-    endpoint: str, authorization: str = "", *, extra_hosts: Collection[str] = ()
+    endpoint: str,
+    authorization: str = "",
+    *,
+    organization_id: str = "",
+    server_id: str = "",
+    extra_hosts: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """`extra_hosts`: the hosts the organization's admins approved (mcp_hosts.organization_hosts)."""
-    url, listed = await _session_request(endpoint, authorization, "tools/list", {}, timeout=20, extra_hosts=extra_hosts)
+    url, listed = await _session_request(
+        endpoint,
+        authorization,
+        "tools/list",
+        {},
+        timeout=20,
+        organization_id=organization_id,
+        server_id=server_id,
+        extra_hosts=extra_hosts,
+    )
     _raise_for_status(listed, url, secret=authorization)
     tools = _tools(_payload(listed))
     if not tools:
@@ -620,6 +651,8 @@ async def call_remote_tool(
     arguments: dict[str, Any],
     authorization: str = "",
     *,
+    organization_id: str = "",
+    server_id: str = "",
     extra_hosts: Collection[str] = (),
 ) -> dict[str, Any]:
     url, called = await _session_request(
@@ -628,6 +661,8 @@ async def call_remote_tool(
         "tools/call",
         {"name": name, "arguments": arguments},
         timeout=60,
+        organization_id=organization_id,
+        server_id=server_id,
         extra_hosts=extra_hosts,
     )
     _raise_for_status(called, url, call=True, secret=authorization)
