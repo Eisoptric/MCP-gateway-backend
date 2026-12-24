@@ -54,6 +54,19 @@ def _same_arguments(organization_id: str, action: Action, approval: Approval, ar
 
 MAX_PENDING_APPROVALS_PER_AGENT = 100
 
+
+def lock_pending_approval_admission_statement(agent_id: str):
+    return select(Agent.id).where(Agent.id == agent_id).with_for_update()
+
+
+def _pending_limit_error(request_id: Any) -> dict[str, Any]:
+    return rpc_error(
+        request_id,
+        -32004,
+        f"too_many_pending_approvals: this agent already has {MAX_PENDING_APPROVALS_PER_AGENT} requests waiting for approval",
+    )
+
+
 # A person or a rule closed the request. Expiry has its own message.
 _CLOSED_BY_DECISION = frozenset({ApprovalStatus.REJECTED, ApprovalStatus.CANCELLED, ApprovalStatus.INVALIDATED})
 # What a second sender of an approved call is told once the first has started it.
@@ -168,6 +181,10 @@ class GatewayMcp(ClientAgentMixin):
             )
             or 0
         )
+
+    async def _lock_pending_admission(self, session: AsyncSession, agent: Agent) -> None:
+        """Serialize this agent's fresh approval requests until the request transaction commits."""
+        await session.execute(lock_pending_approval_admission_statement(agent.id))
 
     async def _exposed(self, session: AsyncSession, agent: Agent) -> list[tuple[Tool, ToolSetItem]]:
         if not agent.tool_set_id:
@@ -540,14 +557,36 @@ class GatewayMcp(ClientAgentMixin):
         """Hold the call and ask people to approve it."""
         from app.features.execution.approvals.services.approval_service import approval_service
 
+        action_ident = ""
+        stored_arguments: dict[str, Any] = {}
         if action is None and await self._pending_for(session, agent) >= MAX_PENDING_APPROVALS_PER_AGENT:
-            # Each held call stores a run, an action, an approval and audit rows. An agent that keeps
-            # asking cannot bury the review queue; it must wait for people to decide.
-            return rpc_error(
-                request_id,
-                -32004,
-                f"too_many_pending_approvals: this agent already has {MAX_PENDING_APPROVALS_PER_AGENT} requests waiting for approval",
-            )
+            # Preserve the cheap, established refusal when the committed queue is already full.
+            # This is only a fast path; the locked re-count below is the admission decision.
+            return _pending_limit_error(request_id)
+        if action is None:
+            action_ident = new_id("act")
+            from app.features.execution.activity.services.zero_access import protect_mapping
+            from app.features.execution.approvals.services.approval_service import parameter_digest as digest_of
+
+            # Payload preparation may commit isolated invalid-key cleanup, so it must finish before
+            # the transaction takes the admission lock that protects the count and following insert.
+            envelope = await protect_mapping(session, agent.organization_id, action_ident, "action", arguments)
+            stored_arguments = {"digest": digest_of(agent.organization_id, arguments)}
+            if envelope is None:
+                # No payload key: keep the approved arguments sealed with the organization content key,
+                # so execution sends the real arguments instead of this record.
+                stored_arguments.update(server_sealed(agent.organization_id, arguments))
+            else:
+                stored_arguments["envelope"] = envelope
+                stored_arguments["encryption"] = PAYLOAD_ENCRYPTION
+
+            # Hold one stable row while counting and inserting. Concurrent fresh requests for this
+            # agent then observe each earlier committed approval before deciding whether to admit.
+            await self._lock_pending_admission(session, agent)
+            if await self._pending_for(session, agent) >= MAX_PENDING_APPROVALS_PER_AGENT:
+                # Each held call stores a run, an action, an approval and audit rows. An agent that keeps
+                # asking cannot bury the review queue; it must wait for people to decide.
+                return _pending_limit_error(request_id)
 
         # Run ids are always generated here. An agent-supplied gatewayRunId only refers to a run it already owns.
         if run_id:
@@ -567,19 +606,6 @@ class GatewayMcp(ClientAgentMixin):
             await session.flush()
 
         if action is None:
-            action_ident = new_id("act")
-            from app.features.execution.activity.services.zero_access import protect_mapping
-            from app.features.execution.approvals.services.approval_service import parameter_digest as digest_of
-
-            envelope = await protect_mapping(session, agent.organization_id, action_ident, "action", arguments)
-            stored_arguments: dict[str, Any] = {"digest": digest_of(agent.organization_id, arguments)}
-            if envelope is None:
-                # No payload key: keep the approved arguments sealed with the organization content key,
-                # so execution sends the real arguments instead of this record.
-                stored_arguments.update(server_sealed(agent.organization_id, arguments))
-            else:
-                stored_arguments["envelope"] = envelope
-                stored_arguments["encryption"] = PAYLOAD_ENCRYPTION
             action = Action(
                 id=action_ident,
                 run_id=run.id,

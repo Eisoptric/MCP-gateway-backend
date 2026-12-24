@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 
 from app.db.database import get_session
 from app.main import app
@@ -719,13 +720,36 @@ async def test_an_agent_cannot_flood_the_approval_queue(client, monkeypatch):
     monkeypatch.setattr(module, "MAX_PENDING_APPROVALS_PER_AGENT", 2)
     calls, seen = {"n": 0}, []
     _people_list, _groups, access, agent_id = await _payments(client, monkeypatch, calls, seen)
+    admission_order: list[str] = []
+    original_lock = module.gateway_mcp._lock_pending_admission
+    original_count = module.gateway_mcp._pending_for
+
+    async def lock(session, agent):
+        admission_order.append("lock")
+        return await original_lock(session, agent)
+
+    async def count(session, agent):
+        admission_order.append("count")
+        return await original_count(session, agent)
+
+    monkeypatch.setattr(module.gateway_mcp, "_lock_pending_admission", lock)
+    monkeypatch.setattr(module.gateway_mcp, "_pending_for", count)
     for n in range(2):
         held = await _request(client, access, agent_id, {"amount": n})
         assert held["error"]["data"]["code"] == "approval_pending"
     refused = await _request(client, access, agent_id, {"amount": 99})
     assert "too_many_pending_approvals" in refused["error"]["message"]
+    assert admission_order == ["count", "lock", "count"] * 2 + ["count"]
     listed = await client.get("/approvals", params={"limit": 1})
     assert listed.status_code == 200 and len(listed.json()) == 1
+
+
+def test_pending_approval_admission_locks_the_agent_row():
+    from app.features.mcp.gateway.services.gateway_mcp import lock_pending_approval_admission_statement
+
+    sql = str(lock_pending_approval_admission_statement("agent_x").compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" in sql
+    assert "agents.id" in sql
 
 
 # Stored results ------------------------------------------------------------------------------------
