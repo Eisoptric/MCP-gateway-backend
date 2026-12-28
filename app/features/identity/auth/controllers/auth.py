@@ -74,7 +74,7 @@ from app.features.identity.auth.services.mailer import (
     send_signup_code,
 )
 from app.features.organization.org.services.mapping_service import mapping_service
-from app.features.mcp.servers.services.mcp_gateway import load_org_mcp_snapshot, organization_mcp_snapshot
+from app.features.mcp.servers.services.mcp_gateway import organization_mcp_snapshot
 from app.features.organization.org.services.member_service import member_service
 from app.features.organization.org.services.accounts import profile_identity
 from app.features.tooling.tool_sets.services.tool_set_service import tool_set_service
@@ -129,7 +129,7 @@ async def serialize_user(session, user: User) -> UserRead:
     # Each list needs the access its own endpoint asks for (GET /agents, /mcp-servers, /tool-sets).
     # Without the check, a member with no agent access still received every agent's instructions here.
     agents, servers, tool_sets = [], [], []
-    raw_servers = None
+    raw_servers = []
     if allows(permissions, "agents", "read"):
         agents = [
             serialize_agent(agent)
@@ -143,11 +143,7 @@ async def serialize_user(session, user: User) -> UserRead:
             serialize_tool_set(item)
             for item in await tool_set_service.list_sets(session, user.organization_id)
         ]
-    snapshot = (
-        organization_mcp_snapshot(raw_servers)
-        if raw_servers is not None
-        else await load_org_mcp_snapshot(session, user.organization_id)
-    )
+    snapshot = organization_mcp_snapshot(raw_servers)
     return UserRead(
         id=user.id,
         email=user.email,
