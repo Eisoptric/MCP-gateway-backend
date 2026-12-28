@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 
+import pytest
 from sqlalchemy import select
 
 from app.cli.reseal import Keys, main, reseal
@@ -207,6 +208,57 @@ class _Store:
     def write(self, name, blob):
         self.written.append(name)
         self.entries[name] = blob
+
+
+class _Transaction:
+    def __init__(self, events):
+        self.events = events
+
+    async def commit(self):
+        self.events.append("commit")
+
+    async def rollback(self):
+        self.events.append("rollback")
+
+
+async def test_partial_secret_manager_failure_rolls_back_before_postgres_commit():
+    from app.cli.reseal import _commit_reseal
+
+    events = []
+
+    class FailingStore:
+        def write(self, name, blob):
+            events.append(name)
+            if name == "second":
+                raise RuntimeError("Secret Manager unavailable")
+
+    with pytest.raises(RuntimeError, match="Secret Manager unavailable"):
+        await _commit_reseal(_Transaction(events), FailingStore(), [("first", "blob"), ("second", "blob")])
+
+    assert events == ["first", "second", "rollback"]
+
+
+async def test_secret_manager_finishes_before_postgres_commit():
+    from app.cli.reseal import _commit_reseal
+
+    events = []
+
+    class Store:
+        def write(self, name, blob):
+            events.append(name)
+
+    await _commit_reseal(_Transaction(events), Store(), [("secret_manager", "blob")])
+
+    assert events == ["secret_manager", "commit"]
+
+
+async def test_database_only_reseal_still_commits():
+    from app.cli.reseal import _commit_reseal
+
+    events = []
+    await _commit_reseal(_Transaction(events), None, [])
+
+    assert events == ["commit"]
 
 
 def test_reseal_moves_secret_manager_entries_and_can_be_repeated():
