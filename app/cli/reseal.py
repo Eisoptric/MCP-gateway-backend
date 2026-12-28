@@ -11,9 +11,9 @@ sealed again with the new one, in one transaction:
 
 When GATEWAY_SECRET_PROJECT is set the vault lives in Secret Manager, not in the
 database. Those entries are re-sealed too, each as a new secret version. Secret
-Manager is outside the database transaction, so its writes happen last and only
-after everything opened; a run that stops part way can be repeated, because an
-entry the new key already opens is skipped.
+Manager is outside the database transaction, so its writes happen only after
+everything opened, but before the database commits; a run that stops part way can
+be repeated, because an entry the new key already opens is skipped.
 
     python -m app.cli.reseal --old-key OLD_VERSION --new-key NEW_VERSION           # dry run
     python -m app.cli.reseal --old-key OLD_VERSION --new-key NEW_VERSION --apply
@@ -434,6 +434,16 @@ def write_store(store: Any, pending: list[tuple[str, str]]) -> None:
         store.write(name, blob)
 
 
+async def _commit_reseal(transaction: Any, store: Any, pending: list[tuple[str, str]]) -> None:
+    if store is not None:
+        try:
+            await asyncio.to_thread(write_store, store, pending)
+        except BaseException:
+            await transaction.rollback()
+            raise
+    await transaction.commit()
+
+
 async def _run(old_key: str, new_key: str, apply: bool, allow_unopened: bool) -> int:
     from app.core.config import get_settings
     from app.db.database import engine
@@ -464,10 +474,8 @@ async def _run(old_key: str, new_key: str, apply: bool, allow_unopened: bool) ->
             print("rolled back: some values did not open with the old key", file=sys.stderr)
             return 1
         if apply:
-            # Commit Postgres first so a DB rollback never leaves Secret Manager under the new key.
-            await transaction.commit()
-            if store is not None:
-                await asyncio.to_thread(write_store, store, pending)
+            # Secret Manager writes are retryable; Postgres changes under the new key are not.
+            await _commit_reseal(transaction, store, pending)
             print("committed")
         else:
             await transaction.rollback()
