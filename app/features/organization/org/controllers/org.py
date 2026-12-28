@@ -90,7 +90,7 @@ async def get_org(session: SessionDep, user: CurrentUser):
     raw_servers = []
     if allows(permissions, "agents", "read"):
         agents = [
-            serialize_agent(agent)
+            serialize_agent(agent, show_profile=allows(permissions, "team", "read"))
             for agent in await mapping_service.list_org_agents(session, user.organization_id)
         ]
         raw_servers = await mapping_service.list_org_mcp_servers(session, user.organization_id)

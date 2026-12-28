@@ -132,7 +132,7 @@ async def serialize_user(session, user: User) -> UserRead:
     raw_servers = []
     if allows(permissions, "agents", "read"):
         agents = [
-            serialize_agent(agent)
+            serialize_agent(agent, show_profile=allows(permissions, "team", "read"))
             for agent in await mapping_service.list_org_agents(session, user.organization_id)
             if str((agent.settings or {}).get("origin") or "") != "gateway_mcp"
         ]

@@ -12,6 +12,7 @@ from app.features.identity.auth.controllers.deps import (
     SessionDep,
     TeamWrite,
 )
+from app.features.organization.org.services.access import allows
 from app.schemas import AgentRead, AgentUpdate
 from app.models import OAuthAccess, OAuthClient, User
 from app.features.agent.agents.services.agent_service import agent_service
@@ -45,7 +46,12 @@ def _profile_user_id(agent) -> str:
     return profile
 
 
-async def _registrations(session, agents) -> dict[str, dict[str, str]]:
+async def _registrations(session, agents, employee) -> dict[str, dict[str, str]]:
+    if not allows(employee.permissions, "team", "read"):
+        return {
+            agent.id: {"client_id": str((agent.settings or {}).get("client_id") or "").strip()}
+            for agent in agents
+        }
     user_ids = {user_id for agent in agents if (user_id := _profile_user_id(agent))}
     users: dict[str, User] = {}
     if user_ids:
@@ -86,8 +92,15 @@ async def _registrations(session, agents) -> dict[str, dict[str, str]]:
     return out
 
 
-def serialize_agent(agent, pushed: bool | None = None, registration: dict[str, str] | None = None) -> AgentRead:
+def serialize_agent(
+    agent,
+    pushed: bool | None = None,
+    registration: dict[str, str] | None = None,
+    *,
+    show_profile: bool = False,
+) -> AgentRead:
     reg = registration or {}
+    settings = agent.settings or {}
     return AgentRead(
         id=agent.id,
         name=agent.name,
@@ -97,7 +110,7 @@ def serialize_agent(agent, pushed: bool | None = None, registration: dict[str, s
         enrolled=str((agent.settings or {}).get("origin") or "") == "gateway_mcp",
         last_seen_at=agent.last_seen_at,
         tool_set_id=agent.tool_set_id,
-        profile_id=str((agent.settings or {}).get("profile_id") or "") or None,
+        profile_id=(str(settings.get("profile_id") or "") or None) if show_profile or "user_id" in reg else None,
         origin=str((agent.settings or {}).get("origin") or "") or None,
         client_id=reg.get("client_id") or None,
         registered_user_id=reg.get("user_id") or None,
@@ -111,14 +124,14 @@ def serialize_agent(agent, pushed: bool | None = None, registration: dict[str, s
 async def list_agents(session: SessionDep, user: CurrentUser, _access: AgentsRead, page: Page):
     await mapping_service.bind_workspace(session, user)
     agents = await agent_service.list_agents(session, user, limit=page.limit, offset=page.offset)
-    registrations = await _registrations(session, agents)
+    registrations = await _registrations(session, agents, _access)
     return [serialize_agent(agent, registration=registrations.get(agent.id)) for agent in agents]
 
 
 @router.get("/{agent_id}", response_model=AgentRead)
 async def get_agent(agent_id: str, session: SessionDep, user: CurrentUser, _access: AgentsRead):
     agent = await agent_service.get_agent(session, user, agent_id)
-    registrations = await _registrations(session, [agent])
+    registrations = await _registrations(session, [agent], _access)
     return serialize_agent(agent, registration=registrations.get(agent.id))
 
 
@@ -131,7 +144,7 @@ async def update_agent(
     employee: AgentsWrite,
 ):
     agent = await agent_service.update_agent(session, user, employee, agent_id, body)
-    registrations = await _registrations(session, [agent])
+    registrations = await _registrations(session, [agent], employee)
     return serialize_agent(agent, pushed=False, registration=registrations.get(agent.id))
 
 
