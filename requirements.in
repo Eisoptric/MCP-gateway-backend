@@ -9,7 +9,7 @@
 # For a security fix released within that window, add to both commands
 #   --exclude-newer-package <package>=<a date just after its release>
 # and remove it once EXCLUDE_NEWER passes that date. The locks were last made with
-# EXCLUDE_NEWER=2026-12-05T00:00:00Z, which already covers the earlier exceptions
+# EXCLUDE_NEWER=2026-12-14T00:00:00Z, which already covers the earlier exceptions
 # (pydantic 2.14.2 for GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29, opentelemetry-api
 # 1.45.2 for GHSA-mf5v-w3w3-f6cg / CVE-2026-126360, pyasn1).
 #
@@ -24,14 +24,14 @@ sqlalchemy==2.1.10
 asyncpg==0.32.0
 alembic==1.20.1
 pydantic==2.14.4
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
 python-dotenv==1.2.4
 greenlet==3.5.6
 httpx==0.28.1
 cryptography==50.0.2
 argon2-cffi==25.1.0
 webauthn==3.0.1
-google-cloud-secret-manager==2.31.0
+google-cloud-secret-manager==2.34.0
 google-cloud-kms==3.19.0
 # Security fixes for shared TLS trust and parsers used by transitive dependencies.
 certifi==2026.11.20
