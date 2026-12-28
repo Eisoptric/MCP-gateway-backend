@@ -150,6 +150,7 @@ async def test_a_listening_stream_gives_its_connection_back_first(monkeypatch):
     async def found(session_id, user_id, client_id):
         import asyncio
 
+        order.append("session looked up")
         return SimpleNamespace(queue=asyncio.Queue(), streams=0)
 
     monkeypatch.setattr(controller, "_caller", caller)
@@ -157,7 +158,7 @@ async def test_a_listening_stream_gives_its_connection_back_first(monkeypatch):
     request = SimpleNamespace(headers={"mcp-session-id": "s1"})
     response = await controller.gateway_mcp_listen(request, Session())
     order.append("stream returned")
-    assert order == ["commit", "close", "stream returned"]
+    assert order == ["commit", "close", "session looked up", "stream returned"]
     assert response.media_type == "text/event-stream"
 
 

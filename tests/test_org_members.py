@@ -153,8 +153,53 @@ async def test_a_member_without_agent_access_is_not_sent_agents_through_the_summ
     ):
         assert body["agents"] == [] and body["mcp_servers"] == []
         assert body.get("tool_sets", []) == [] and body["users"] == []
+        # The gateway status names each server and its endpoint, so it is the same list again.
+        assert body["mcp_gateway"]["servers"] == [] and body["mcp_gateway"]["total"] == 0
 
     # Someone who may read agents still gets them.
     mine = (await client.get("/org")).json()
     assert mine["agents"] and mine["mcp_servers"]
     assert (await client.get("/auth/me")).json()["agents"]
+
+
+async def test_a_member_without_team_access_is_not_told_who_registered_an_agent(client):
+    """The registration names a person and their email, which GET /org/members refuses to them."""
+    from tests.oauth_access import oauth_access
+
+    access = await oauth_access(client, "Owned Agent")
+    opened = await client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {access}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Owned Agent"}}},
+    )
+    assert opened.status_code == 200, opened.text
+    invited = await client.post(
+        "/org/invites", json={"email": "operator@example.com", "name": "Operator", "role": "operator"}
+    )
+    accepted = await client.post("/auth/accept-invite", json={"token": invited.json()["token"], "password": "password1"})
+    assert accepted.status_code == 200, accepted.text
+    headers = {"Authorization": f"Bearer {accepted.json()['token']}"}
+
+    def owned(agents):
+        return next(item for item in agents if item["name"] == "Owned Agent")
+
+    seen = owned((await client.get("/agents")).json())
+    assert seen["registered_user_email"] == "rick@example.com"
+    assert seen["profile_id"] == "org_default:user_operator"
+    assert owned((await client.get("/org")).json()["agents"])["profile_id"] == seen["profile_id"]
+    platform = (await client.get("/admin/orgs/org_default/agents")).json()
+    assert owned(platform)["profile_id"] == seen["profile_id"]
+
+    path = f"/agents/{seen['id']}"
+    changed = await client.patch(path, headers=headers, json={"description": "Checked"})
+    assert changed.status_code == 200, changed.text
+    for hidden in (
+        owned((await client.get("/agents", headers=headers)).json()),
+        (await client.get(path, headers=headers)).json(),
+        changed.json(),
+        owned((await client.get("/org", headers=headers)).json()["agents"]),
+    ):
+        assert hidden["profile_id"] is None and hidden["registered_user_id"] is None
+        assert hidden["registered_user_name"] is None and hidden["registered_user_email"] is None
+    # Which client an agent signs in as is not a person, so it stays.
+    assert (await client.get(path, headers=headers)).json()["client_id"] == seen["client_id"]

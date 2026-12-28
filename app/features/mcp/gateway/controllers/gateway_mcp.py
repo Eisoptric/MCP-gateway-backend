@@ -145,15 +145,16 @@ async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONRes
 @router.get("/mcp")
 async def gateway_mcp_listen(request: Request, session: SessionDep) -> StreamingResponse:
     user, _client_name, client_id = await _caller(request, session)
+    # The stream can stay open for minutes and never touches the database again. Give the
+    # connection back now; otherwise a handful of listening agents would hold the whole pool.
+    # It goes back before the session lookup, which takes a connection of its own.
+    await session.commit()
+    await session.close()
     session_id = (request.headers.get("mcp-session-id") or "").strip()
     record = await mcp_sessions.get(session_id, user.id, client_id)
     if record is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "MCP session not found")
     stream, queue = mcp_sessions.listen(record)
-    # The stream can stay open for minutes and never touches the database again. Give the
-    # connection back now; otherwise a handful of listening agents would hold the whole pool.
-    await session.commit()
-    await session.close()
 
     async def events():
         try:

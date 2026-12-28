@@ -147,7 +147,7 @@ async def get_org(organization_id: str, session: SessionDep, _admin: PlatformAdm
         **snap,
         members=[serialize_member(item) for item in members],
         users=[serialize_admin_user(user, security.get(user.id)) for user in users],
-        agents=[serialize_agent(item) for item in agents],
+        agents=[serialize_agent(item, show_profile=True) for item in agents],
         health=AdminHealthCheck(**await admin_service.org_health(session, org, summary=snap)),
         mcp_servers=[serialize_mcp_server(item) for item in servers],
         policies=[AdminPolicySummary(**item) for item in await admin_service.org_policies(session, org.id)],
@@ -276,7 +276,7 @@ async def reset_org_member_password(
 async def list_org_agents(organization_id: str, session: SessionDep, _admin: PlatformAdmin):
     await admin_service.get_org(session, organization_id)
     agents = await admin_service.list_agents(session, organization_id)
-    return [serialize_agent(item) for item in agents]
+    return [serialize_agent(item, show_profile=True) for item in agents]
 
 
 @router.get("/users", response_model=list[AdminUserRead])
