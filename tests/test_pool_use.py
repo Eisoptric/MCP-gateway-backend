@@ -80,6 +80,58 @@ async def test_a_failed_upstream_call_still_leaves_its_request_record(client, mo
     assert len(after) == len(before) + 1
 
 
+async def test_mcp_auth_connection_is_released_before_the_shared_rate_limit(monkeypatch):
+    from app.core import rate_limit
+    from app.features.credentials.vault.services import pq_crypto
+    from app.features.mcp.gateway.controllers import gateway_mcp as controller
+
+    order = []
+    organization = SimpleNamespace(id="org_1", kind="team")
+    user = SimpleNamespace(id="user_1", organization_id=organization.id, organization=organization)
+
+    class Session:
+        async def commit(self):
+            order.append("auth committed")
+
+    session = Session()
+
+    async def caller(_request, received_session):
+        assert received_session is session
+        order.append("authenticated")
+        return user, "Agent", "client_1"
+
+    async def warm(organization_id):
+        assert organization_id == organization.id
+        order.append("key warmed")
+
+    async def allowed(key, *, limit, window):
+        assert key == "mcp:user_1:client_1"
+        assert (limit, window) == (controller.MCP_CALLS_PER_MINUTE, 60)
+        order.append("rate limit counted")
+        assert order == ["authenticated", "auth committed", "key warmed", "rate limit counted"]
+        return True
+
+    async def read_capped(_request):
+        return b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+    async def handle(received_session, received_user, **_kwargs):
+        assert received_session is session
+        assert received_user is user
+        order.append("handled")
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(controller, "_caller", caller)
+    monkeypatch.setattr(pq_crypto, "warm_content_key", warm)
+    monkeypatch.setattr(rate_limit, "allow", allowed)
+    monkeypatch.setattr(controller, "_read_capped", read_capped)
+    monkeypatch.setattr(controller.gateway_mcp, "handle", handle)
+
+    response = await controller.gateway_mcp_endpoint(SimpleNamespace(headers={}), session)
+
+    assert response.status_code == 200
+    assert order == ["authenticated", "auth committed", "key warmed", "rate limit counted", "handled"]
+
+
 async def test_a_listening_stream_gives_its_connection_back_first(monkeypatch):
     from app.features.mcp.gateway.controllers import gateway_mcp as controller
 

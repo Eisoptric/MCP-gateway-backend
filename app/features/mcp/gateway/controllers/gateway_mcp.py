@@ -81,6 +81,11 @@ async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONRes
     except HTTPException:
         raise
     org = user.organization or await session.get(Organization, user.organization_id)
+    # Authentication has loaded everything needed by the rate-limit key. End its read-only
+    # transaction before the shared counter opens its short-lived session, so the rate-limit check
+    # never waits for a second pooled connection while retaining its first. The request session
+    # remains usable and starts a new transaction when gateway handling reaches the database again.
+    await session.commit()
     from app.core.rate_limit import allow
     from app.features.credentials.vault.services.pq_crypto import warm_content_key
 
