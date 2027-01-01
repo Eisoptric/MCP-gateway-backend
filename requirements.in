@@ -17,7 +17,7 @@
 #
 # Install with `pip install --require-hashes -r requirements.txt`.
 # Test-only packages live in requirements-dev.in.
-fastapi==0.168.3
+fastapi==0.170.2
 # fastapi allows any starlette >=1.6.0. Pin it explicitly so the version that
 # carries the Host-header and FileResponse Range fixes cannot float.
 starlette==1.10.0
