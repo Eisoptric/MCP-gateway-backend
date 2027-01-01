@@ -162,6 +162,28 @@ async def test_a_listening_stream_gives_its_connection_back_first(monkeypatch):
     assert response.media_type == "text/event-stream"
 
 
+async def test_head_does_not_replace_the_active_mcp_listener(client, monkeypatch):
+    from app.features.mcp.gateway.controllers import gateway_mcp as controller
+
+    async def caller(request, session):
+        return SimpleNamespace(id="user_1"), "Agent", "client_1"
+
+    monkeypatch.setattr(controller, "_caller", caller)
+    hub = controller.mcp_sessions
+    record = await hub.open("s1", "user_1", "agent_1", "client_1")
+    stream, queue = hub.listen(record)
+    await hub.notify(["agent_1"])
+
+    response = await client.head("/mcp", headers={"Mcp-Session-Id": "s1"})
+
+    assert response.status_code == 405
+    assert set(response.headers["allow"].split(", ")) == {"GET", "POST"}
+    assert response.content == b""
+    assert record.streams == stream and record.queue is queue
+    await hub.notify(["agent_1"])
+    assert [queue.get_nowait()["method"] for _ in range(2)] == ["notifications/tools/list_changed"] * 2
+
+
 async def test_a_stream_that_ends_leaves_the_session_and_pings_while_silent(client, monkeypatch):
     """The platform ends every stream at its time limit. The client reopens it with the same session."""
     import asyncio

@@ -8,18 +8,20 @@
 #     --generate-hashes --exclude-newer "$EXCLUDE_NEWER" -o requirements-dev.txt
 # For a security fix released within that window, add to both commands
 #   --exclude-newer-package <package>=<a date just after its release>
-# and remove it once EXCLUDE_NEWER passes that date. The locks were last made with
-# EXCLUDE_NEWER=2026-12-14T00:00:00Z, which already covers the earlier exceptions
+# and remove it once EXCLUDE_NEWER passes that date. Mirror any exceptions in
+# the locks job in .github/workflows/test.yml. CI reads the cutoff below.
+# EXCLUDE_NEWER=2026-12-18T00:00:00Z
+# This already covers the earlier exceptions
 # (pydantic 2.14.2 for GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29, opentelemetry-api
 # 1.45.2 for GHSA-mf5v-w3w3-f6cg / CVE-2026-126360, pyasn1).
 #
 # Install with `pip install --require-hashes -r requirements.txt`.
 # Test-only packages live in requirements-dev.in.
-fastapi==0.162.0
-# fastapi allows any starlette >=0.46. Pin it explicitly so the version that
+fastapi==0.168.3
+# fastapi allows any starlette >=1.6.0. Pin it explicitly so the version that
 # carries the Host-header and FileResponse Range fixes cannot float.
 starlette==1.10.0
-uvicorn[standard]==0.54.0
+uvicorn[standard]==0.58.0
 sqlalchemy==2.1.10
 asyncpg==0.32.0
 alembic==1.20.1
