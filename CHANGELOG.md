@@ -6,6 +6,8 @@ Notable changes to MCP Gateway Backend. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- Uvicorn 0.58.0. Both dependency locks use the 2026-12-18 UTC cutoff. CI reproduces the locks, installs them on Windows and runs the shared-store tests against PostgreSQL.
+- `HEAD /mcp` explicitly returns 405 so a probe cannot replace the active event stream’s notification queue when the framework falls back to GET.
 - google-cloud-secret-manager 2.31.0 to 2.34.0 and pydantic-settings 2.16.3 to 2.16.4. The locks are regenerated as `requirements.in` describes, with `--exclude-newer 2026-12-14`, which also covers the earlier exception for ruff 0.17.7. The deploy and provisioning workflows use `google-github-actions/auth` 3.1.0.
 - **The hosted service is stopped; the gateway is now something you host yourself.** Eisoptric switched off `api.eisoptric.com` and `console.eisoptric.com` in December 2026. The deploy workflow runs only when started by hand, so a push to `main` no longer deploys. `infra/gcp/README.md` says how to stop and start a deployment.
 - The README, in English and Chinese, is rewritten for self-hosting: creating the KMS key, passing Google credentials to the container, running outside Compose, and the places that still name Eisoptric's addresses. It also corrects what had gone stale: the sign-in example sent the plain password, which the API refuses for accounts made in the console; agents cannot be created through `/agents`; the first start creates an organization, not an admin; and Memorystore is no longer part of the deployment.
@@ -33,6 +35,7 @@ Notable changes to MCP Gateway Backend. The format follows [Keep a Changelog](ht
 
 ### Security
 
+- FastAPI 0.168.3 includes the fix for [GHSA-f56c-v883-vx8r](https://github.com/fastapi/fastapi/security/advisories/GHSA-f56c-v883-vx8r) in request parameter processing.
 - `GET /org/credentials` now needs team write access. Before, any active member could read the provider, endpoint, secret names and paths of the organization's credentials.
 - A connection now carries a generation that changes whenever its endpoint, credential or tools are replaced (migration `072_mcp_connection_generation`), and the stored grant is stamped with it. A call that began before a replacement gets `409 MCP connection changed; try again` instead of sending the new credential to the previous endpoint.
 - Upstream MCP sessions are kept per organization and connection, not per credential. Two organizations, or two connections, that use the same upstream credential no longer share a session id or its cookies. Replacing a connection, refreshing its token or removing it forgets its sessions.

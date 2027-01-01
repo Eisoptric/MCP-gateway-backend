@@ -4,7 +4,7 @@ import json
 import secrets
 
 from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from app.core.public_origin import public_origin
 from app.features.identity.auth.controllers.deps import SessionDep
@@ -140,6 +140,12 @@ async def gateway_mcp_endpoint(request: Request, session: SessionDep) -> JSONRes
     issued = bool(session_id) and (method != "initialize" or "result" in body)
     headers = {"Mcp-Session-Id": session_id} if issued else {}
     return JSONResponse(body, headers=headers)
+
+
+@router.head("/mcp", include_in_schema=False)
+async def gateway_mcp_head() -> Response:
+    # A HEAD fallback to GET would replace the live listener's queue without reading it.
+    return Response(status_code=status.HTTP_405_METHOD_NOT_ALLOWED, headers={"Allow": "GET, POST"})
 
 
 @router.get("/mcp")

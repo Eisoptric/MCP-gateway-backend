@@ -19,6 +19,20 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres: &postgres
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway-ci
+          POSTGRES_DB: gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +71,54 @@ jobs:
         run: pip-audit --requirement requirements.txt --require-hashes --disable-pip
 
       - name: Pytest
+        # This job has its own disposable database. The shared-store fixtures drop shared_keys.
+        env:
+          SHARED_STORE_POSTGRES_URL: postgresql+asyncpg://gateway:gateway-ci@localhost:5432/gateway
         run: pytest
+
+  locks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Reproduce both universal locks with the recorded cutoff
+        run: |
+          set -euo pipefail
+          # Pin the Linux x86_64 wheel so the compiler itself cannot float.
+          echo 'uv==0.13.15 --hash=sha256:58264a947daa2a6da71cd7d63542c0cb3369e70aec905fa13d936d7c67c93b28' |
+            python -m pip install --require-hashes --only-binary=:all: -r /dev/stdin
+          cutoff=$(sed -n 's/^# EXCLUDE_NEWER=//p' requirements.in)
+          test -n "$cutoff"
+          for name in requirements requirements-dev; do
+            uv pip compile "$name.in" --universal --python-version 3.12 \
+              --generate-hashes --exclude-newer "$cutoff" -o "$name.txt" >/dev/null
+          done
+          git diff --exit-code -- requirements.txt requirements-dev.txt
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install both locks in separate clean environments
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv prod
+          ./prod/Scripts/python.exe -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+          ./prod/Scripts/python.exe -m pip check
+          python -m venv dev
+          ./dev/Scripts/python.exe -m pip install --require-hashes -r requirements-dev.txt
+          ./dev/Scripts/python.exe -m pip check
+          ./dev/Scripts/python.exe -c "import colorama, pytest, uvicorn"
 
   # Builds the production image and pushes nothing. The tests above install into the runner's
   # Python, so a change that only breaks the image (a new base image, a dependency with no
@@ -85,24 +146,12 @@ jobs:
           -e DATABASE_URL=postgresql+asyncpg://ci:ci@127.0.0.1:1/ci
           gateway-api:ci -c "import app.main"
 
-  # The tests above run on SQLite. Migrations are PostgreSQL DDL and nothing else ran them
+  # Most tests above run on SQLite. Migrations are PostgreSQL DDL and nothing else ran them
   # before a deploy did, so a bad one was first seen in production.
   migrations:
     runs-on: ubuntu-latest
     services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: gateway
-          POSTGRES_PASSWORD: gateway-ci
-          POSTGRES_DB: gateway
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U gateway -d gateway"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 20
+      postgres: *postgres
     env:
       DATABASE_URL: postgresql+asyncpg://gateway:gateway-ci@localhost:5432/gateway
     steps:
